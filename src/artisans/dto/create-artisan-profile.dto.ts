@@ -1,5 +1,7 @@
 import {
+  IsBoolean,
   IsNumber,
+  IsObject,
   IsOptional,
   IsString,
   Min,
@@ -18,10 +20,11 @@ export class CreateArtisanProfileDto {
   @MinLength(2)
   specialty!: string;
 
-  // Lowest price the artisan charges — displayed as "From ₦X" on the home screen
+  // Lowest price the artisan charges — optional in quote-based flow
+  @IsOptional()
   @IsNumber()
   @Min(0)
-  startingPrice!: number;
+  startingPrice?: number;
 
   // City or area the artisan serves (e.g. "Lagos, Lekki")
   @IsString()
@@ -32,4 +35,14 @@ export class CreateArtisanProfileDto {
   @IsOptional()
   @IsString()
   responseTime?: string;
+
+  // Whether the artisan is currently available for bookings
+  @IsOptional()
+  @IsBoolean()
+  isOnline?: boolean;
+
+  // Weekly availability schedule e.g. { "Monday": "9am-5pm", "Sunday": null }
+  @IsOptional()
+  @IsObject()
+  weeklySchedule?: Record<string, string | null>;
 }

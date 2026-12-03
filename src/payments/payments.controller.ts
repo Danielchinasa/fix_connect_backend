@@ -17,6 +17,7 @@ import {
   HttpStatus,
   Param,
   Post,
+  Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
@@ -47,6 +48,24 @@ export class PaymentsController {
     @Body() dto: InitiatePaymentDto,
   ) {
     return this.paymentsService.initiate(userId, bookingId, dto);
+  }
+
+  /**
+   * GET /payments/resolve-account?bankCode=058&accountNumber=0123456789
+   * Resolve a bank account number to its account holder name via Flutterwave/Paystack.
+   */
+  @Get('resolve-account')
+  @UseGuards(JwtAuthGuard)
+  resolveAccount(
+    @Query('bankCode') bankCode: string,
+    @Query('accountNumber') accountNumber: string,
+    @Query('gateway') gateway?: 'FLUTTERWAVE' | 'PAYSTACK',
+  ) {
+    return this.paymentsService.resolveAccount(
+      bankCode,
+      accountNumber,
+      gateway,
+    );
   }
 
   /**
@@ -105,6 +124,24 @@ export class PaymentsController {
     const signature = (req.headers['stripe-signature'] as string) ?? '';
 
     await this.paymentsService.handleStripeWebhook(payload, signature);
+    return { received: true };
+  }
+
+  /**
+   * POST /payments/webhook/flutterwave
+   * Flutterwave calls this when a charge event occurs (e.g. charge.completed).
+   * The `verif-hash` header is verified inside the service against FLW_WEBHOOK_SECRET.
+   *
+   * Setup in Flutterwave dashboard: Settings → Webhooks → URL + Secret Hash
+   */
+  @Post('webhook/flutterwave')
+  @HttpCode(HttpStatus.OK)
+  async handleFlutterwaveWebhook(@Req() req: RawBodyRequest<Request>) {
+    const payload: string = req.rawBody?.toString() ?? JSON.stringify(req.body);
+    // Flutterwave sends the Secret Hash in `verif-hash` (not a computed HMAC)
+    const signature = (req.headers['verif-hash'] as string) ?? '';
+
+    await this.paymentsService.handleFlutterwaveWebhook(payload, signature);
     return { received: true };
   }
 }

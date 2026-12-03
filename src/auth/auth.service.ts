@@ -347,7 +347,7 @@ export class AuthService {
     artisanProfile?: {
       id: string;
       specialty: string;
-      startingPrice: number;
+      startingPrice: number | null;
       location: string;
       isVerified: boolean;
       isOnline: boolean;

@@ -1,4 +1,8 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { BookingStatus, Role } from '@prisma/client';
 import { EmailService } from '../email/email.service';
 import { PaymentsService } from '../payments/payments.service';
@@ -33,7 +37,7 @@ const makeBooking = (overrides = {}) => ({
   timeSlot: '09:00 - 11:00',
   address: '5 Lagos Street',
   notes: null,
-  totalAmount: 5000,
+  totalAmount: null, // null until artisan submits a quote
   status: BookingStatus.PENDING,
   createdAt: new Date(),
   updatedAt: new Date(),
@@ -41,7 +45,7 @@ const makeBooking = (overrides = {}) => ({
     userId: 'user-artisan',
     user: { firstName: 'John', lastName: 'Doe', avatarUrl: null },
   },
-  category: { id: 'cat-1', name: 'Plumbing', iconUrl: null },
+  category: { id: 'cat-1', name: 'Plumbing', iconSvg: null },
   ...overrides,
 });
 
@@ -51,6 +55,7 @@ describe('BookingsService', () => {
     booking: {
       create: jest.Mock;
       findMany: jest.Mock;
+      findFirst: jest.Mock;
       findUnique: jest.Mock;
       update: jest.Mock;
     };
@@ -66,6 +71,7 @@ describe('BookingsService', () => {
       booking: {
         create: jest.fn(),
         findMany: jest.fn(),
+        findFirst: jest.fn().mockResolvedValue(null), // no active booking by default
         findUnique: jest.fn(),
         update: jest.fn(),
       },
@@ -97,7 +103,7 @@ describe('BookingsService', () => {
       scheduledDate: '2026-06-15',
       timeSlot: '09:00 - 11:00',
       address: '5 Lagos Street, Lekki',
-      totalAmount: 5000,
+      // No totalAmount — the artisan will quote their price later
     };
 
     it('creates and returns booking', async () => {
@@ -120,6 +126,27 @@ describe('BookingsService', () => {
           data: expect.objectContaining({ customerId: 'user-customer' }),
         }),
       );
+    });
+
+    it('throws BadRequestException when an active booking already exists', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce({
+        id: 'profile-1',
+        userId: 'user-artisan',
+        user: {
+          id: 'user-artisan',
+          email: 'artisan@test.com',
+          firstName: 'John',
+        },
+      });
+      // Simulate an existing active booking
+      prisma.booking.findFirst.mockResolvedValueOnce(
+        makeBooking({ status: BookingStatus.PENDING }),
+      );
+
+      await expect(service.create('user-customer', dto)).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      expect(prisma.booking.create).not.toHaveBeenCalled();
     });
 
     it('throws NotFoundException when artisan does not exist', async () => {
@@ -208,18 +235,15 @@ describe('BookingsService', () => {
       ).resolves.toBe(updated);
     });
 
-    it('artisan can confirm a PENDING booking', async () => {
+    it('artisan cannot set CONFIRMED via status endpoint (use accept-quote instead)', async () => {
       prisma.booking.findUnique.mockResolvedValueOnce(makeBooking());
-      const updated = makeBooking({ status: BookingStatus.CONFIRMED });
-      prisma.booking.update.mockResolvedValueOnce(updated);
-
       await expect(
         service.updateStatus(
           'booking-1',
           { status: BookingStatus.CONFIRMED },
           artisanUser,
         ),
-      ).resolves.toBe(updated);
+      ).rejects.toBeInstanceOf(ForbiddenException);
     });
 
     it('customer cannot confirm a booking (wrong transition)', async () => {
@@ -276,6 +300,96 @@ describe('BookingsService', () => {
         where: { id: 'profile-1' },
         data: { completedJobs: { increment: 1 } },
       });
+    });
+  });
+
+  // ─── submitQuote ───────────────────────────────────────────────────────────
+  describe('submitQuote', () => {
+    const quoteDto = { quotedAmount: 8000 };
+
+    it('artisan can submit a quote on a PENDING booking', async () => {
+      prisma.booking.findUnique.mockResolvedValueOnce(
+        makeBooking({ customer: { id: 'user-customer' } }),
+      );
+      const updated = makeBooking({
+        totalAmount: 8000,
+        status: BookingStatus.QUOTE_SENT,
+      });
+      prisma.booking.update.mockResolvedValueOnce(updated);
+      prisma.notification.create.mockResolvedValue({});
+
+      await expect(
+        service.submitQuote('booking-1', quoteDto, artisanUser),
+      ).resolves.toBe(updated);
+      expect(prisma.booking.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            totalAmount: 8000,
+            status: BookingStatus.QUOTE_SENT,
+          }),
+        }),
+      );
+    });
+
+    it('throws BadRequestException when booking is not PENDING', async () => {
+      prisma.booking.findUnique.mockResolvedValueOnce(
+        makeBooking({
+          status: BookingStatus.QUOTE_SENT,
+          customer: { id: 'user-customer' },
+        }),
+      );
+      await expect(
+        service.submitQuote('booking-1', quoteDto, artisanUser),
+      ).rejects.toThrow('PENDING');
+    });
+
+    it('throws ForbiddenException when caller is not the artisan', async () => {
+      prisma.booking.findUnique.mockResolvedValueOnce(
+        makeBooking({ customer: { id: 'user-customer' } }),
+      );
+      await expect(
+        service.submitQuote('booking-1', quoteDto, customer),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+
+  // ─── acceptQuote ───────────────────────────────────────────────────────────
+  describe('acceptQuote', () => {
+    it('customer can accept a QUOTE_SENT booking', async () => {
+      prisma.booking.findUnique.mockResolvedValueOnce(
+        makeBooking({ status: BookingStatus.QUOTE_SENT, totalAmount: 8000 }),
+      );
+      const updated = makeBooking({
+        status: BookingStatus.CONFIRMED,
+        totalAmount: 8000,
+      });
+      prisma.booking.update.mockResolvedValueOnce(updated);
+      prisma.notification.create.mockResolvedValue({});
+
+      await expect(service.acceptQuote('booking-1', customer)).resolves.toBe(
+        updated,
+      );
+      expect(prisma.booking.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: { status: BookingStatus.CONFIRMED },
+        }),
+      );
+    });
+
+    it('throws BadRequestException when booking is not QUOTE_SENT', async () => {
+      prisma.booking.findUnique.mockResolvedValueOnce(makeBooking());
+      await expect(service.acceptQuote('booking-1', customer)).rejects.toThrow(
+        'QUOTE_SENT',
+      );
+    });
+
+    it('throws ForbiddenException when caller is not the customer', async () => {
+      prisma.booking.findUnique.mockResolvedValueOnce(
+        makeBooking({ status: BookingStatus.QUOTE_SENT }),
+      );
+      await expect(
+        service.acceptQuote('booking-1', artisanUser),
+      ).rejects.toBeInstanceOf(ForbiddenException);
     });
   });
 });

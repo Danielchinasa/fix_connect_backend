@@ -1,6 +1,7 @@
 import {
   IsBoolean,
   IsNumber,
+  IsObject,
   IsOptional,
   IsString,
   Min,
@@ -37,4 +38,9 @@ export class UpdateArtisanProfileDto {
   @IsOptional()
   @IsBoolean()
   isOnline?: boolean;
+
+  // Weekly availability schedule e.g. { "Monday": "9am-5pm", "Sunday": null }
+  @IsOptional()
+  @IsObject()
+  weeklySchedule?: Record<string, string | null>;
 }

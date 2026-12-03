@@ -1,6 +1,7 @@
-import { Controller, Get, Param, Patch, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { RegisterDeviceTokenDto } from './dto/register-device-token.dto';
 import { NotificationsService } from './notifications.service';
 
 // ─── Access control summary ───────────────────────────────────────────────────
@@ -47,5 +48,15 @@ export class NotificationsController {
     @Param('id') notificationId: string,
   ) {
     return this.notificationsService.markOneRead(userId, notificationId);
+  }
+
+  // ─── Register FCM push token ───────────────────────────────────────────────
+  // POST /notifications/device-token
+  @Post('device-token')
+  registerDeviceToken(
+    @CurrentUser('sub') userId: string,
+    @Body() dto: RegisterDeviceTokenDto,
+  ) {
+    return this.notificationsService.registerDeviceToken(userId, dto);
   }
 }

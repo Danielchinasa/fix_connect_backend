@@ -7,11 +7,16 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { KycStatus, PaymentStatus, WithdrawalStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateArtisanProfileDto } from './dto/create-artisan-profile.dto';
+import { CreateWithdrawalDto } from './dto/create-withdrawal.dto';
 import { SetCategoriesDto } from './dto/set-categories.dto';
 import { UpdateArtisanProfileDto } from './dto/update-artisan-profile.dto';
+import { UpsertPayoutAccountDto } from './dto/upsert-payout-account.dto';
 
 // ─── Shared include shapes ────────────────────────────────────────────────────
 // Defining these once avoids repeating the same nested object in every query.
@@ -20,7 +25,7 @@ const LIST_INCLUDE = {
   user: { select: { firstName: true, lastName: true, avatarUrl: true } },
   categories: {
     include: {
-      category: { select: { id: true, name: true, iconUrl: true } },
+      category: { select: { id: true, name: true, iconSvg: true } },
     },
   },
 } as const;
@@ -29,6 +34,13 @@ const DETAIL_INCLUDE = {
   user: { select: { firstName: true, lastName: true, avatarUrl: true } },
   categories: { include: { category: true } },
   workSamples: true,
+  kyc: {
+    select: {
+      status: true,
+      idType: true,
+      rejectionReason: true,
+    },
+  },
 } as const;
 
 // Maximum work samples an artisan can upload
@@ -38,7 +50,10 @@ const MAX_WORK_SAMPLES = 10;
 export class ArtisansService {
   private readonly logger = new Logger(ArtisansService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly configService?: ConfigService,
+  ) {}
 
   // ─── Public: list all artisans ───────────────────────────────────────────────
   // Optional ?categoryId query param narrows results to artisans offering
@@ -175,6 +190,76 @@ export class ArtisansService {
   //
   // We validate the IDs first so the artisan gets a clear 400 error instead
   // of a cryptic foreign-key constraint failure from the database.
+  // ─── Public: featured artisans (home screen spotlight) ─────────────────────
+  // Returns up to `limit` artisans ordered by: active featured slots first,
+  // then top-rated to fill any remaining spots.
+  // "Active featured" means isFeatured=true AND (featuredUntil IS NULL OR featuredUntil > now).
+  // To monetise: when an artisan pays, set isFeatured=true + featuredUntil=now+30d
+  // via PATCH /artisans/:id/feature — no code changes needed.
+  async findFeatured(limit = 10) {
+    const now = new Date();
+
+    const featured = await this.prisma.artisanProfile.findMany({
+      where: {
+        user: { isActive: true },
+        isFeatured: true,
+        OR: [{ featuredUntil: null }, { featuredUntil: { gt: now } }],
+      },
+      include: LIST_INCLUDE,
+      orderBy: { rating: 'desc' },
+      take: limit,
+    });
+
+    // Pad with top-rated non-featured artisans when featured slots are empty or few
+    const remaining = limit - featured.length;
+    if (remaining > 0) {
+      const featuredIds = featured.map((a) => a.id);
+      const topRated = await this.prisma.artisanProfile.findMany({
+        where: {
+          user: { isActive: true },
+          id: { notIn: featuredIds },
+        },
+        include: LIST_INCLUDE,
+        orderBy: { rating: 'desc' },
+        take: remaining,
+      });
+      return [...featured, ...topRated];
+    }
+
+    return featured;
+  }
+
+  // ─── Admin: feature / unfeature an artisan ───────────────────────────────────
+  // days=0 removes the featured status. days>0 sets it for that many days.
+  // days=null sets it permanently (no expiry) — use for manual/admin grants.
+  async featureArtisan(
+    artisanProfileId: string,
+    days: number | null,
+  ) {
+    const profile = await this.prisma.artisanProfile.findUnique({
+      where: { id: artisanProfileId },
+    });
+
+    if (!profile) {
+      throw new NotFoundException(`Artisan profile '${artisanProfileId}' not found`);
+    }
+
+    if (days === 0) {
+      return this.prisma.artisanProfile.update({
+        where: { id: artisanProfileId },
+        data: { isFeatured: false, featuredUntil: null },
+      });
+    }
+
+    const featuredUntil =
+      days === null ? null : new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+
+    return this.prisma.artisanProfile.update({
+      where: { id: artisanProfileId },
+      data: { isFeatured: true, featuredUntil },
+    });
+  }
+
   async setCategories(userId: string, dto: SetCategoriesDto): Promise<void> {
     const profile = await this.findMyProfile(userId);
 
@@ -202,5 +287,243 @@ export class ArtisansService {
         })),
       });
     });
+  }
+
+  // ─── Artisan: payout bank account ────────────────────────────────────────────
+  async getPayoutAccount(userId: string) {
+    const profile = await this.findMyProfile(userId);
+    const account = await this.prisma.artisanBankAccount.findUnique({
+      where: { artisanProfileId: profile.id },
+      select: {
+        id: true,
+        bankName: true,
+        bankCode: true,
+        accountNumber: true,
+        accountName: true,
+        isVerified: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+
+    if (!account) {
+      return {
+        bankName: null,
+        bankCode: null,
+        accountNumber: null,
+        accountName: null,
+        isVerified: false,
+      };
+    }
+
+    return account;
+  }
+
+  async upsertPayoutAccount(userId: string, dto: UpsertPayoutAccountDto) {
+    const profile = await this.findMyProfile(userId);
+
+    return this.prisma.artisanBankAccount.upsert({
+      where: { artisanProfileId: profile.id },
+      create: {
+        artisanProfileId: profile.id,
+        bankName: dto.bankName,
+        bankCode: dto.bankCode ?? null,
+        accountNumber: dto.accountNumber,
+        accountName: dto.accountName,
+        isVerified: Boolean(dto.bankCode),
+      },
+      update: {
+        bankName: dto.bankName,
+        bankCode: dto.bankCode ?? undefined,
+        accountNumber: dto.accountNumber,
+        accountName: dto.accountName,
+        isVerified: dto.bankCode ? true : undefined,
+      },
+      select: {
+        id: true,
+        bankName: true,
+        bankCode: true,
+        accountNumber: true,
+        accountName: true,
+        isVerified: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+  }
+
+  // ─── Artisan: earnings & withdrawals ─────────────────────────────────────────
+  private async computeEarningsForProfile(
+    artisanProfileId: string,
+    tx: Pick<PrismaService, 'payment' | 'withdrawal'> = this.prisma,
+  ) {
+    const commissionPercent =
+      this.configService?.get<number>('PLATFORM_COMMISSION_PERCENT', 5) ?? 5;
+    const netFactor = (100 - commissionPercent) / 100;
+
+    const [heldAgg, releasedAgg, withdrawnAgg] = await Promise.all([
+      tx.payment.aggregate({
+        where: {
+          booking: { artisanProfileId },
+          status: PaymentStatus.HELD,
+        },
+        _sum: { amount: true },
+      }),
+      tx.payment.aggregate({
+        where: {
+          booking: { artisanProfileId },
+          status: PaymentStatus.RELEASED,
+        },
+        _sum: { amount: true },
+      }),
+      tx.withdrawal.aggregate({
+        where: {
+          artisanProfileId,
+          status: { not: WithdrawalStatus.FAILED },
+        },
+        _sum: { amount: true },
+      }),
+    ]);
+
+    const pendingEscrow = Number(
+      ((heldAgg._sum.amount ?? 0) * netFactor).toFixed(2),
+    );
+    const totalEarned = Number(
+      ((releasedAgg._sum.amount ?? 0) * netFactor).toFixed(2),
+    );
+    const withdrawnTotal = withdrawnAgg._sum.amount ?? 0;
+    const availableBalance = Math.max(
+      0,
+      Number((totalEarned - withdrawnTotal).toFixed(2)),
+    );
+
+    return { availableBalance, totalEarned, pendingEscrow };
+  }
+
+  async getEarnings(userId: string) {
+    const profile = await this.findMyProfile(userId);
+    return this.computeEarningsForProfile(profile.id);
+  }
+
+  async requestWithdrawal(userId: string, dto: CreateWithdrawalDto) {
+    const profile = await this.findMyProfile(userId);
+
+    const bankAccount = await this.prisma.artisanBankAccount.findUnique({
+      where: { artisanProfileId: profile.id },
+    });
+    if (!bankAccount) {
+      throw new BadRequestException(
+        'Please save a payout bank account before requesting a withdrawal',
+      );
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const { availableBalance } = await this.computeEarningsForProfile(
+        profile.id,
+        tx,
+      );
+
+      if (dto.amount > availableBalance) {
+        throw new BadRequestException(
+          `Insufficient available balance (available: ${availableBalance})`,
+        );
+      }
+
+      return tx.withdrawal.create({
+        data: {
+          artisanProfileId: profile.id,
+          amount: dto.amount,
+          bankName: bankAccount.bankName,
+          bankCode: bankAccount.bankCode,
+          accountNumber: bankAccount.accountNumber,
+          accountName: bankAccount.accountName,
+          status: WithdrawalStatus.PENDING,
+          reference: `wd_${profile.id.slice(-6)}_${Date.now()}`,
+        },
+        select: {
+          id: true,
+          amount: true,
+          bankName: true,
+          accountNumber: true,
+          accountName: true,
+          status: true,
+          createdAt: true,
+        },
+      });
+    });
+  }
+
+  async getWithdrawals(userId: string) {
+    const profile = await this.findMyProfile(userId);
+
+    return this.prisma.withdrawal.findMany({
+      where: { artisanProfileId: profile.id },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        amount: true,
+        bankName: true,
+        accountNumber: true,
+        status: true,
+        createdAt: true,
+      },
+    });
+  }
+
+  // ─── Artisan: KYC verification ───────────────────────────────────────────────
+  async submitKyc(
+    userId: string,
+    idType: string,
+    idPhotoUrl: string,
+    selfiePhotoUrl: string,
+  ) {
+    const profile = await this.findMyProfile(userId);
+
+    return this.prisma.artisanKyc.upsert({
+      where: { artisanProfileId: profile.id },
+      create: {
+        artisanProfileId: profile.id,
+        idType,
+        idPhotoUrl,
+        selfiePhotoUrl,
+        status: KycStatus.PENDING,
+      },
+      update: {
+        idType,
+        idPhotoUrl,
+        selfiePhotoUrl,
+        status: KycStatus.PENDING,
+        rejectionReason: null,
+      },
+      select: {
+        status: true,
+        idType: true,
+        rejectionReason: true,
+        idPhotoUrl: true,
+        selfiePhotoUrl: true,
+      },
+    });
+  }
+
+  async getKyc(userId: string) {
+    const profile = await this.findMyProfile(userId);
+    const kyc = await this.prisma.artisanKyc.findUnique({
+      where: { artisanProfileId: profile.id },
+      select: {
+        status: true,
+        idType: true,
+        rejectionReason: true,
+      },
+    });
+
+    if (!kyc) {
+      return {
+        status: KycStatus.NOT_SUBMITTED,
+        idType: null,
+        rejectionReason: null,
+      };
+    }
+
+    return kyc;
   }
 }

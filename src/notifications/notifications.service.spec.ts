@@ -47,13 +47,17 @@ describe('NotificationsService', () => {
 
   // ─── findMine ────────────────────────────────────────────────────────────────
   describe('findMine', () => {
-    it('queries notifications for the correct userId ordered by sentAt desc', () => {
+    it('queries notifications for the correct userId ordered by sentAt desc', async () => {
       const notifications = [makeNotification()];
-      prisma.notification.findMany.mockReturnValueOnce(notifications);
+      prisma.notification.findMany.mockResolvedValueOnce(notifications);
 
-      // findMine returns the Prisma promise directly — no await needed here
-      // because the mock returns synchronously and we just check the return value
-      expect(service.findMine('user-1')).toBe(notifications);
+      const result = await service.findMine('user-1');
+      expect(result).toEqual([
+        {
+          ...notifications[0],
+          createdAt: notifications[0].sentAt,
+        },
+      ]);
 
       expect(prisma.notification.findMany).toHaveBeenCalledWith({
         where: { userId: 'user-1' },

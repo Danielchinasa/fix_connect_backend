@@ -241,6 +241,10 @@ npm run start:prod
 
 **Postman Collection:** Import `FixConnect.postman_collection.json` from the root of this repository. After running `POST /auth/login`, the `accessToken` and `refreshToken` are automatically stored as collection variables and injected into all subsequent requests.
 
+**Local Development Test Credentials:**
+- Customer: `daniel@example.com` / `Password123!`
+- Artisan: `testbot3@grr.la` / `Password123!`
+
 ---
 
 ## API Reference

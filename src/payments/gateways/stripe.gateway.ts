@@ -165,4 +165,11 @@ export class StripeGatewayService implements PaymentGatewayInterface {
     void params;
     return { accountName: 'Manually Verified' };
   }
+
+  // Stripe verification is handled via webhook only (no reference-based lookup in stub)
+  async verifyTransaction(
+    _reference: string,
+  ): Promise<{ paid: boolean; amount: number } | null> {
+    return null;
+  }
 }

@@ -13,6 +13,7 @@ import { NotificationsModule } from './notifications/notifications.module';
 import { SavedAddressesModule } from './saved-addresses/saved-addresses.module';
 import { PaymentsModule } from './payments/payments.module';
 import { BankAccountsModule } from './bank-accounts/bank-accounts.module';
+import { ConversationsModule } from './conversations/conversations.module';
 
 @Module({
   imports: [
@@ -31,6 +32,7 @@ import { BankAccountsModule } from './bank-accounts/bank-accounts.module';
     SavedAddressesModule,
     PaymentsModule,
     BankAccountsModule,
+    ConversationsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

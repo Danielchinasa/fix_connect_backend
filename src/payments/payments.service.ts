@@ -23,6 +23,7 @@ import { ConfigService } from '@nestjs/config';
 import { BookingStatus, NotificationType, PaymentStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
+  FLUTTERWAVE_GATEWAY,
   PAYSTACK_GATEWAY,
   STRIPE_GATEWAY,
 } from './gateways/payment-gateway.interface';
@@ -40,6 +41,8 @@ export class PaymentsService {
     private readonly paystackGateway: PaymentGatewayInterface,
     @Inject(STRIPE_GATEWAY)
     private readonly stripeGateway: PaymentGatewayInterface,
+    @Inject(FLUTTERWAVE_GATEWAY)
+    private readonly flutterwaveGateway: PaymentGatewayInterface,
     private readonly configService: ConfigService,
   ) {
     // Read commission from env; defaults to 5 if not set
@@ -76,7 +79,12 @@ export class PaymentsService {
     // ── 2. Booking must be confirmed before payment ──────────────────────────
     if (booking.status === BookingStatus.PENDING) {
       throw new BadRequestException(
-        'The artisan must confirm the booking before you can pay',
+        'The artisan has not submitted a quote yet. Wait for QUOTE_SENT, then accept it before paying.',
+      );
+    }
+    if (booking.status === BookingStatus.QUOTE_SENT) {
+      throw new BadRequestException(
+        "You must accept the artisan's quote before initiating payment.",
       );
     }
 
@@ -105,13 +113,25 @@ export class PaymentsService {
 
     // ── 4. Select gateway by currency ────────────────────────────────────────
     const currency = dto.currency;
-    const gateway = this.selectGateway(currency);
-    const gatewayName = currency === 'NGN' ? 'PAYSTACK' : 'STRIPE';
+    const gateway = this.selectGateway(currency, dto.gateway);
+    const gatewayName =
+      currency === 'NGN'
+        ? dto.gateway === 'FLUTTERWAVE'
+          ? 'FLUTTERWAVE'
+          : 'PAYSTACK'
+        : 'STRIPE';
 
     // Unique reference we generate (used to reconcile the webhook event)
     const reference = `fc_${bookingId.slice(-8)}_${Date.now()}`;
 
     // Gateways expect the amount in their smallest unit (kobo / cents)
+    // totalAmount is guaranteed non-null here because acceptQuote() sets it
+    // before moving the booking to CONFIRMED, and we reject anything not CONFIRMED above.
+    if (booking.totalAmount === null) {
+      throw new BadRequestException(
+        'Booking has no quoted amount. The artisan must submit a quote first.',
+      );
+    }
     const amountInSmallestUnit = Math.round(booking.totalAmount * 100);
 
     // ── 5. Call the gateway ──────────────────────────────────────────────────
@@ -121,6 +141,7 @@ export class PaymentsService {
       reference,
       customerEmail: booking.customer.email,
       bookingId,
+      callbackUrl: dto.callbackUrl,
     });
 
     // ── 6. Persist / update the Payment record ───────────────────────────────
@@ -191,6 +212,24 @@ export class PaymentsService {
       throw new NotFoundException('No payment record found for this booking');
     }
 
+    // ── On-demand verification ────────────────────────────────────────────────
+    // If the payment is still PENDING, check directly with the gateway.
+    // This handles: local dev (no webhook), slow webhooks, or missed events.
+    // If the gateway confirms payment, we process it exactly as the webhook would.
+    if (payment.status === PaymentStatus.PENDING && payment.paystackReference) {
+      const gateway = this.selectGateway(payment.currency, payment.gateway);
+      const result = await gateway.verifyTransaction(payment.paystackReference);
+      if (result?.paid) {
+        await this.markPaymentHeld(
+          payment.paystackReference,
+          result.amount,
+          'paystackReference',
+        );
+        // Return the freshly updated record
+        return this.prisma.payment.findUnique({ where: { bookingId } });
+      }
+    }
+
     return payment;
   }
 
@@ -239,6 +278,57 @@ export class PaymentsService {
       // Stripe uses PaymentIntent IDs (pi_...) as the reference stored in paystackReference
       await this.markPaymentHeld(reference, amount, 'paystackReference');
     }
+  }
+
+  /**
+   * Process an incoming Flutterwave webhook.
+   * The controller passes the raw body and the verif-hash header.
+   * Docs: https://developer.flutterwave.com/docs/integration-guides/webhooks
+   */
+  async handleFlutterwaveWebhook(
+    payload: string,
+    signature: string,
+  ): Promise<void> {
+    if (!this.flutterwaveGateway.verifyWebhookSignature(payload, signature)) {
+      throw new ForbiddenException('Invalid Flutterwave webhook signature');
+    }
+
+    const { event, reference, amount } =
+      this.flutterwaveGateway.parseWebhookEvent(payload);
+    this.logger.log(`[Flutterwave Webhook] event=${event} | ref=${reference}`);
+
+    // Flutterwave fires "charge.completed" (including for NGN banktransfer)
+    // with status "successful" (or "completed" on some bank transfer events).
+    if (event === 'charge.completed') {
+      const body = JSON.parse(payload) as Record<string, any>;
+      const status = ((body.data?.status as string) ?? '').toLowerCase();
+      if (status === 'successful' || status === 'completed') {
+        await this.markPaymentHeld(reference, amount, 'paystackReference');
+      }
+    }
+
+    // Future events:
+    // 'transfer.completed'  → confirm payout reached artisan
+    // 'charge.disputed'     → flag booking as DISPUTED
+  }
+
+  /**
+   * Resolve a Nigerian bank account number against a bank code to get the account holder name.
+   */
+  async resolveAccount(
+    bankCode: string,
+    accountNumber: string,
+    gateway?: 'FLUTTERWAVE' | 'PAYSTACK',
+  ): Promise<{ accountName: string }> {
+    if (!bankCode || !accountNumber) {
+      throw new BadRequestException(
+        'bankCode and accountNumber query parameters are required',
+      );
+    }
+
+    const selected =
+      gateway === 'PAYSTACK' ? this.paystackGateway : this.flutterwaveGateway;
+    return selected.verifyBankAccount({ bankCode, accountNumber });
   }
 
   /**
@@ -295,7 +385,8 @@ export class PaymentsService {
     );
 
     // ── 4. Call the gateway to transfer funds ────────────────────────────────
-    const gateway = this.selectGateway(payment.currency);
+    // Use the same gateway that collected the payment
+    const gateway = this.selectGateway(payment.currency, payment.gateway);
     const reference = `release_${bookingId.slice(-8)}_${Date.now()}`;
 
     const result = await gateway.disburseToArtisan({
@@ -327,11 +418,17 @@ export class PaymentsService {
   // ─────────────────────────────────────────────────────────────────────────────
 
   /**
-   * Choose a gateway based on the payment currency.
-   * NGN → Paystack, everything else → Stripe.
+   * Choose a gateway based on currency and optional gateway preference.
+   * NGN + FLUTTERWAVE → Flutterwave, NGN default → Paystack, other → Stripe.
    */
-  private selectGateway(currency: string): PaymentGatewayInterface {
-    return currency === 'NGN' ? this.paystackGateway : this.stripeGateway;
+  private selectGateway(
+    currency: string,
+    gateway?: string,
+  ): PaymentGatewayInterface {
+    if (currency === 'NGN' && gateway === 'FLUTTERWAVE')
+      return this.flutterwaveGateway;
+    if (currency === 'NGN') return this.paystackGateway;
+    return this.stripeGateway;
   }
 
   /**
@@ -358,20 +455,35 @@ export class PaymentsService {
       return;
     }
 
+    if (payment.status === PaymentStatus.HELD || payment.status === PaymentStatus.RELEASED) {
+      this.logger.log(
+        `[Webhook] Payment for reference '${reference}' is already ${payment.status}; skipping`,
+      );
+      return;
+    }
+
     // Find the customer to create the notification
     const booking = await this.prisma.booking.findUnique({
       where: { id: payment.bookingId },
-      select: { customerId: true },
+      select: { customerId: true, status: true },
     });
 
     if (!booking) return;
 
-    // Update payment and create notification in a transaction
+    // Update payment and move CONFIRMED booking -> IN_PROGRESS in a transaction
     await this.prisma.$transaction([
       this.prisma.payment.update({
         where: { id: payment.id },
         data: { status: PaymentStatus.HELD, paidAt: new Date() },
       }),
+      ...(booking.status === BookingStatus.CONFIRMED
+        ? [
+            this.prisma.booking.update({
+              where: { id: payment.bookingId },
+              data: { status: BookingStatus.IN_PROGRESS },
+            }),
+          ]
+        : []),
       this.prisma.notification.create({
         data: {
           userId: booking.customerId,
@@ -380,7 +492,7 @@ export class PaymentsService {
           title: 'Payment received',
           body:
             `Your payment of ${payment.currency} ${payment.amount.toLocaleString('en-NG')} ` +
-            'has been received and held securely until the job is completed.',
+            'has been received and held securely. The artisan will begin work shortly.',
         },
       }),
     ]);

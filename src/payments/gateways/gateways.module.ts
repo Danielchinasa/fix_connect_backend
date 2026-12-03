@@ -1,20 +1,26 @@
 // ─── Gateways Module ──────────────────────────────────────────────────────────
-// A shared module that provides and exports both payment gateway stubs.
+// A shared module that provides and exports all payment gateway implementations.
 // Both PaymentsModule and BankAccountsModule import this.
-// When you have real keys, swap the stubs out here — nothing else changes.
+// When you have real keys, the gateways pick them up automatically via ConfigService.
 
 import { Module } from '@nestjs/common';
-import { PAYSTACK_GATEWAY, STRIPE_GATEWAY } from './payment-gateway.interface';
+import { ConfigModule } from '@nestjs/config';
+import {
+  FLUTTERWAVE_GATEWAY,
+  PAYSTACK_GATEWAY,
+  STRIPE_GATEWAY,
+} from './payment-gateway.interface';
+import { FlutterwaveGatewayService } from './flutterwave.gateway';
 import { PaystackGatewayService } from './paystack.gateway';
 import { StripeGatewayService } from './stripe.gateway';
 
 @Module({
+  imports: [ConfigModule],
   providers: [
-    // Register PaystackGatewayService under the PAYSTACK_GATEWAY injection token
     { provide: PAYSTACK_GATEWAY, useClass: PaystackGatewayService },
-    // Register StripeGatewayService under the STRIPE_GATEWAY injection token
     { provide: STRIPE_GATEWAY, useClass: StripeGatewayService },
+    { provide: FLUTTERWAVE_GATEWAY, useClass: FlutterwaveGatewayService },
   ],
-  exports: [PAYSTACK_GATEWAY, STRIPE_GATEWAY],
+  exports: [PAYSTACK_GATEWAY, STRIPE_GATEWAY, FLUTTERWAVE_GATEWAY],
 })
 export class GatewaysModule {}

@@ -1,11 +1,4 @@
-import {
-  IsDateString,
-  IsNumber,
-  IsOptional,
-  IsString,
-  Min,
-  MinLength,
-} from 'class-validator';
+import { IsDateString, IsOptional, IsString, MinLength } from 'class-validator';
 
 export class CreateBookingDto {
   // The artisan's profile ID (not user ID) — what the customer is booking
@@ -38,9 +31,4 @@ export class CreateBookingDto {
   @IsOptional()
   @IsString()
   notes?: string;
-
-  // Total quoted price the customer has agreed to
-  @IsNumber()
-  @Min(0)
-  totalAmount!: number;
 }

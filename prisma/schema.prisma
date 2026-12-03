@@ -21,12 +21,15 @@ enum Role {
 }
 
 enum BookingStatus {
-  PENDING
-  CONFIRMED
+  PENDING              // Awaiting artisan quote
+  QUOTE_SENT           // Artisan has set a price; awaiting customer acceptance
+  CONFIRMED            // Customer accepted the quote; ready for payment
   IN_PROGRESS
-  COMPLETED
+  PENDING_CONFIRMATION // Artisan marked done; waiting for customer to confirm or dispute
+  COMPLETED            // Customer confirmed job; triggers escrow release
   CANCELLED
-  DISPUTED
+  DECLINED             // Artisan declined the request
+  DISPUTED             // Customer raised a dispute; admin reviews
 }
 
 enum PaymentStatus {
@@ -38,7 +41,14 @@ enum PaymentStatus {
 }
 
 enum NotificationType {
-  BOOKING_CONFIRMED
+  BOOKING_REQUESTED     // Artisan receives: new booking request
+  BOOKING_CONFIRMED     // Legacy / admin use
+  BOOKING_QUOTE_SENT    // Customer receives: artisan has quoted a price
+  BOOKING_QUOTE_ACCEPTED // Artisan receives: customer accepted the quote
+  BOOKING_DECLINED      // Customer receives: artisan declined the request
+  BOOKING_PENDING_CONFIRMATION  // Customer receives: artisan marked done, please confirm or dispute
+  BOOKING_COMPLETED             // Artisan receives: customer confirmed job, payment released
+  BOOKING_DISPUTED              // Admin receives: customer raised a dispute
   BOOKING_REMINDER
   BOOKING_CANCELLED
   PAYMENT_SUCCESS
@@ -78,6 +88,7 @@ model User {
   otps               Otp[]
   refreshTokens      RefreshToken[]
   savedAddresses     SavedAddress[]
+  deviceTokens       DeviceToken[]
 
   @@map("users")
 }
@@ -119,10 +130,12 @@ model ArtisanProfile {
   userId         String   @unique
   bio            String?
   specialty      String
-  startingPrice  Float
+  startingPrice  Float?
   location       String
   isVerified     Boolean  @default(false)
   isOnline       Boolean  @default(false)
+  isFeatured     Boolean  @default(false)
+  featuredUntil  DateTime? // null = featured indefinitely; set to a future date for paid slots
   completedJobs  Int      @default(0)
   rating         Float    @default(0)
   responseTime   String?
@@ -136,6 +149,8 @@ model ArtisanProfile {
   workSamples WorkSample[]
   categories  ArtisanCategory[]
   bankAccount ArtisanBankAccount?
+  kyc         ArtisanKyc?
+  withdrawals Withdrawal[]
 
   @@map("artisan_profiles")
 }
@@ -195,7 +210,12 @@ model Booking {
   timeSlot           String
   address            String
   notes              String?
-  totalAmount        Float
+  imageUrls          String[]      @default([])
+  proofImageUrls     String[]      @default([])
+  completionNote     String?
+  statusReason       String?
+  // Set by the artisan when they submit a quote; null until then
+  totalAmount        Float?
   status             BookingStatus @default(PENDING)
   createdAt          DateTime      @default(now())
   updatedAt          DateTime      @updatedAt
@@ -270,16 +290,70 @@ model ArtisanBankAccount {
   id                    String   @id @default(cuid())
   artisanProfileId      String   @unique
   bankName              String
-  bankCode              String   // Paystack bank code e.g. "058" for GTBank
+  bankCode              String?  // Paystack/Flutterwave bank code e.g. "058" for GTBank
   accountNumber         String
-  accountName           String   // Verified account name from Paystack API
+  accountName           String   // Verified account name from gateway API or user-supplied
   paystackRecipientCode String?  // Created by POST /transferrecipient
   isVerified            Boolean  @default(false)
   createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
 
   artisanProfile ArtisanProfile @relation(fields: [artisanProfileId], references: [id], onDelete: Cascade)
 
   @@map("artisan_bank_accounts")
+}
+
+// ─── Artisan KYC Verification ─────────────────────────────────────────────────
+
+enum KycStatus {
+  NOT_SUBMITTED
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+model ArtisanKyc {
+  id               String    @id @default(cuid())
+  artisanProfileId String    @unique
+  idType           String
+  idPhotoUrl       String
+  selfiePhotoUrl   String
+  status           KycStatus @default(PENDING)
+  rejectionReason  String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  artisanProfile ArtisanProfile @relation(fields: [artisanProfileId], references: [id], onDelete: Cascade)
+
+  @@map("artisan_kyc")
+}
+
+// ─── Artisan Withdrawals ──────────────────────────────────────────────────────
+
+enum WithdrawalStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model Withdrawal {
+  id               String           @id @default(cuid())
+  artisanProfileId String
+  amount           Float
+  bankName         String
+  bankCode         String?
+  accountNumber    String
+  accountName      String
+  status           WithdrawalStatus @default(PENDING)
+  reference        String?          @unique
+  failureReason    String?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  artisanProfile ArtisanProfile @relation(fields: [artisanProfileId], references: [id], onDelete: Cascade)
+
+  @@map("withdrawals")
 }
 
 // ─── Conversation / Messaging ─────────────────────────────────────────────────
@@ -373,4 +447,19 @@ model SavedAddress {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("saved_addresses")
+}
+
+// ─── Device Token (FCM Push Notifications) ────────────────────────────────────
+
+model DeviceToken {
+  id        String   @id @default(cuid())
+  userId    String
+  token     String   @unique
+  platform  String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("device_tokens")
 }

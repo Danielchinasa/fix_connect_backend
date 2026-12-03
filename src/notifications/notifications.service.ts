@@ -4,6 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { RegisterDeviceTokenDto } from './dto/register-device-token.dto';
 
 @Injectable()
 export class NotificationsService {
@@ -11,13 +12,16 @@ export class NotificationsService {
 
   // ─── Get my notifications ─────────────────────────────────────────────────────
   // Returns all notifications for the authenticated user, ordered newest first.
-  // The mobile app will display these in a list — no pagination yet, but we could
-  // add `take` / `skip` later without changing the controller signature.
-  findMine(userId: string) {
-    return this.prisma.notification.findMany({
+  async findMine(userId: string) {
+    const notifications = await this.prisma.notification.findMany({
       where: { userId },
       orderBy: { sentAt: 'desc' },
     });
+
+    return notifications.map((n) => ({
+      ...n,
+      createdAt: n.sentAt,
+    }));
   }
 
   // ─── Mark a single notification as read ───────────────────────────────────────
@@ -65,5 +69,21 @@ export class NotificationsService {
     });
 
     return { updated: result.count };
+  }
+
+  // ─── Register FCM device token ────────────────────────────────────────────────
+  async registerDeviceToken(userId: string, dto: RegisterDeviceTokenDto) {
+    return this.prisma.deviceToken.upsert({
+      where: { token: dto.token },
+      create: {
+        userId,
+        token: dto.token,
+        platform: dto.platform,
+      },
+      update: {
+        userId,
+        platform: dto.platform,
+      },
+    });
   }
 }

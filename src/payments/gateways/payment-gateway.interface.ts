@@ -7,6 +7,7 @@
 // Injection tokens used with @Inject() to choose which gateway to receive
 export const PAYSTACK_GATEWAY = 'PAYSTACK_GATEWAY';
 export const STRIPE_GATEWAY = 'STRIPE_GATEWAY';
+export const FLUTTERWAVE_GATEWAY = 'FLUTTERWAVE_GATEWAY';
 
 // ─── Input / Output shapes ────────────────────────────────────────────────────
 
@@ -19,6 +20,8 @@ export interface GatewayInitiateParams {
   customerEmail: string;
   /** Stored as metadata so the webhook can map the event back to a booking */
   bookingId: string;
+  /** Optional redirect URL after the customer completes payment in the WebView */
+  callbackUrl?: string;
 }
 
 export interface GatewayInitiateResult {
@@ -109,4 +112,14 @@ export interface PaymentGatewayInterface {
     accountNumber: string;
     bankCode: string;
   }): Promise<{ accountName: string }>;
+
+  /**
+   * Verify a transaction by its reference directly with the gateway.
+   * Used for on-demand verification when the webhook hasn't fired yet
+   * (e.g. local dev or as a fallback).
+   * Returns null if the gateway does not support on-demand verification.
+   */
+  verifyTransaction(
+    reference: string,
+  ): Promise<{ paid: boolean; amount: number } | null>;
 }
