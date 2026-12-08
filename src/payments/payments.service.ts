@@ -18,9 +18,11 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BookingStatus, NotificationType, PaymentStatus } from '@prisma/client';
+import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   FLUTTERWAVE_GATEWAY,
@@ -44,6 +46,7 @@ export class PaymentsService {
     @Inject(FLUTTERWAVE_GATEWAY)
     private readonly flutterwaveGateway: PaymentGatewayInterface,
     private readonly configService: ConfigService,
+    @Optional() private readonly notificationsService?: NotificationsService,
   ) {
     // Read commission from env; defaults to 5 if not set
     this.commissionPercent = this.configService.get<number>(
@@ -496,6 +499,21 @@ export class PaymentsService {
         },
       }),
     ]);
+
+    this.notificationsService
+      ?.sendPushToUser(booking.customerId, {
+        title: 'Payment received',
+        body:
+          `Your payment of ${payment.currency} ${payment.amount.toLocaleString('en-NG')} ` +
+          'has been received and held securely. The artisan will begin work shortly.',
+        data: {
+          bookingId: payment.bookingId,
+          type: NotificationType.PAYMENT_SUCCESS,
+        },
+      })
+      .catch((err: Error) =>
+        this.logger.warn(`Push notification failed: ${err.message}`),
+      );
 
     this.logger.log(
       `[Payment] Booking ${payment.bookingId} marked HELD | amount=${payment.currency} ${payment.amount}`,

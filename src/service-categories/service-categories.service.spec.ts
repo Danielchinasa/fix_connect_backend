@@ -9,6 +9,7 @@ const makeCategory = (overrides = {}) => ({
   description: 'All plumbing services',
   isActive: true,
   createdAt: new Date(),
+  _count: { artisans: 3 },
   ...overrides,
 });
 
@@ -40,14 +41,18 @@ describe('ServiceCategoriesService', () => {
 
   // ─── findAll ────────────────────────────────────────────────────────────────
   describe('findAll', () => {
-    it('returns active categories ordered by name', () => {
+    it('returns active categories ordered by name', async () => {
       const categories = [makeCategory()];
-      prisma.serviceCategory.findMany.mockReturnValueOnce(categories);
+      prisma.serviceCategory.findMany.mockResolvedValueOnce(categories);
 
-      expect(service.findAll()).toBe(categories);
+      const result = await service.findAll();
+      expect(result).toEqual([
+        expect.objectContaining({ id: 'cat-1', name: 'Plumbing', artisanCount: 3 }),
+      ]);
       expect(prisma.serviceCategory.findMany).toHaveBeenCalledWith({
         where: { isActive: true },
         orderBy: { name: 'asc' },
+        include: { _count: { select: { artisans: true } } },
       });
     });
   });
@@ -80,7 +85,7 @@ describe('ServiceCategoriesService', () => {
     });
 
     it('throws ConflictException when name already exists', async () => {
-      prisma.serviceCategory.findUnique.mockResolvedValueOnce(makeCategory());
+      prisma.serviceCategory.findFirst.mockResolvedValueOnce(makeCategory());
 
       await expect(service.create({ name: 'Plumbing' })).rejects.toBeInstanceOf(
         ConflictException,

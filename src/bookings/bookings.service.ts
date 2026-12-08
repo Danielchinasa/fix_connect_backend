@@ -4,9 +4,13 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import { BookingStatus, NotificationType, Role } from '@prisma/client';
 import { EmailService } from '../email/email.service';
+import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type { JwtPayload } from '../auth/types/jwt-payload.type';
 import { PaymentsService } from '../payments/payments.service';
@@ -62,16 +66,40 @@ const TERMINAL_STATUSES = new Set<BookingStatus>([
   BookingStatus.DISPUTED,
 ]);
 
+const QUOTE_RESPONSE_TIMEOUT_MS = 24 * 60 * 60 * 1000; // 24 hours
+const EXPIRY_SWEEP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+
 @Injectable()
-export class BookingsService {
+export class BookingsService implements OnModuleInit, OnModuleDestroy {
   // Logger lets us record notification failures without crashing the request
   private readonly logger = new Logger(BookingsService.name);
+  private expiryTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly emailService: EmailService,
     private readonly paymentsService: PaymentsService,
+    @Optional() private readonly notificationsService?: NotificationsService,
   ) {}
+
+  onModuleInit() {
+    this.expiryTimer = setInterval(() => {
+      this.expireStaleBookings().catch((err: unknown) =>
+        this.logger.error(
+          'Failed to sweep stale bookings',
+          err instanceof Error ? err.message : err,
+        ),
+      );
+    }, EXPIRY_SWEEP_INTERVAL_MS);
+    this.expiryTimer.unref?.();
+  }
+
+  onModuleDestroy() {
+    if (this.expiryTimer) {
+      clearInterval(this.expiryTimer);
+      this.expiryTimer = null;
+    }
+  }
 
   // ─── Customer: create a booking ───────────────────────────────────────────────
   // The customer ID comes from the JWT — customers cannot book on behalf of others.
@@ -182,6 +210,20 @@ export class BookingsService {
       );
     }
 
+    if (
+      booking.createdAt &&
+      Date.now() - booking.createdAt.getTime() > QUOTE_RESPONSE_TIMEOUT_MS
+    ) {
+      await this.cancelExpiredBooking(
+        booking.id,
+        booking.customer.id,
+        'Automatically cancelled: artisan did not submit a quote within 24 hours.',
+      );
+      throw new BadRequestException(
+        'This booking expired because no quote was submitted within 24 hours.',
+      );
+    }
+
     const updated = await this.prisma.booking.update({
       where: { id: bookingId },
       data: { totalAmount: dto.quotedAmount, status: BookingStatus.QUOTE_SENT },
@@ -228,6 +270,20 @@ export class BookingsService {
       );
     }
 
+    if (
+      booking.updatedAt &&
+      Date.now() - booking.updatedAt.getTime() > QUOTE_RESPONSE_TIMEOUT_MS
+    ) {
+      await this.cancelExpiredBooking(
+        booking.id,
+        booking.artisanProfile.userId,
+        'Automatically cancelled: customer did not respond to the quote within 24 hours.',
+      );
+      throw new BadRequestException(
+        'This quote expired because it was not accepted within 24 hours.',
+      );
+    }
+
     const updated = await this.prisma.booking.update({
       where: { id: bookingId },
       data: { status: BookingStatus.CONFIRMED },
@@ -262,7 +318,7 @@ export class BookingsService {
     return this.prisma.booking.findMany({
       where: { artisanProfileId },
       include: BOOKING_INCLUDE,
-      orderBy: { scheduledDate: 'asc' },
+      orderBy: { createdAt: 'desc' },
     });
   }
 
@@ -445,15 +501,27 @@ export class BookingsService {
     bookingId: string,
     customerId: string,
   ): Promise<void> {
+    const title = 'Job marked as complete — please confirm';
+    const body =
+      'Your artisan says the job is done. Confirm to release payment, or raise a dispute if you are not satisfied. If you take no action within 24 hours, the payment will be automatically released to the artisan.';
     await this.prisma.notification.create({
       data: {
         userId: customerId,
         bookingId,
         type: NotificationType.BOOKING_PENDING_CONFIRMATION,
-        title: 'Job marked as complete — please confirm',
-        body: 'Your artisan says the job is done. Confirm to release payment, or raise a dispute if you are not satisfied. If you take no action within 24 hours, the payment will be automatically released to the artisan.',
+        title,
+        body,
       },
     });
+    this.notificationsService
+      ?.sendPushToUser(customerId, {
+        title,
+        body,
+        data: { bookingId, type: NotificationType.BOOKING_PENDING_CONFIRMATION },
+      })
+      .catch((err: Error) =>
+        this.logger.warn(`Push notification failed: ${err.message}`),
+      );
   }
 
   // ─── Private: notify artisan that customer confirmed the job ────────────────
@@ -461,15 +529,27 @@ export class BookingsService {
     bookingId: string,
     artisanUserId: string,
   ): Promise<void> {
+    const title = 'Job confirmed — payment released!';
+    const body =
+      'The customer has confirmed your work. Your payment has been released to your account.';
     await this.prisma.notification.create({
       data: {
         userId: artisanUserId,
         bookingId,
         type: NotificationType.BOOKING_COMPLETED,
-        title: 'Job confirmed — payment released!',
-        body: 'The customer has confirmed your work. Your payment has been released to your account.',
+        title,
+        body,
       },
     });
+    this.notificationsService
+      ?.sendPushToUser(artisanUserId, {
+        title,
+        body,
+        data: { bookingId, type: NotificationType.BOOKING_COMPLETED },
+      })
+      .catch((err: Error) =>
+        this.logger.warn(`Push notification failed: ${err.message}`),
+      );
   }
 
   // ─── Private: notify customer that artisan has quoted ─────────────────────
@@ -478,15 +558,26 @@ export class BookingsService {
     customerId: string,
     quotedAmount: number,
   ): Promise<void> {
+    const title = 'Artisan has quoted a price';
+    const body = `Your artisan has submitted a quote of ₦${quotedAmount.toLocaleString()}. Open the app to accept or decline.`;
     await this.prisma.notification.create({
       data: {
         userId: customerId,
         bookingId,
         type: NotificationType.BOOKING_QUOTE_SENT,
-        title: 'Artisan has quoted a price',
-        body: `Your artisan has submitted a quote of ₦${quotedAmount.toLocaleString()}. Open the app to accept or decline.`,
+        title,
+        body,
       },
     });
+    this.notificationsService
+      ?.sendPushToUser(customerId, {
+        title,
+        body,
+        data: { bookingId, type: NotificationType.BOOKING_QUOTE_SENT },
+      })
+      .catch((err: Error) =>
+        this.logger.warn(`Push notification failed: ${err.message}`),
+      );
   }
 
   // ─── Private: notify artisan that customer accepted the quote ───────────────
@@ -494,15 +585,27 @@ export class BookingsService {
     bookingId: string,
     artisanUserId: string,
   ): Promise<void> {
+    const title = 'Quote accepted!';
+    const body =
+      'The customer has accepted your quote. They will proceed to payment shortly.';
     await this.prisma.notification.create({
       data: {
         userId: artisanUserId,
         bookingId,
         type: NotificationType.BOOKING_QUOTE_ACCEPTED,
-        title: 'Quote accepted!',
-        body: 'The customer has accepted your quote. They will proceed to payment shortly.',
+        title,
+        body,
       },
     });
+    this.notificationsService
+      ?.sendPushToUser(artisanUserId, {
+        title,
+        body,
+        data: { bookingId, type: NotificationType.BOOKING_QUOTE_ACCEPTED },
+      })
+      .catch((err: Error) =>
+        this.logger.warn(`Push notification failed: ${err.message}`),
+      );
   }
 
   // ─── Private: send booking notifications ───────────────────────────────────
@@ -526,15 +629,29 @@ export class BookingsService {
     });
 
     // 1. In-app notification — stored in DB, visible in the app's notification list
+    const pushTitle = 'New booking request';
+    const pushBody = `You have a new booking request for "${booking.serviceDescription}" on ${formattedDate}. Review and submit your quote.`;
     await this.prisma.notification.create({
       data: {
         userId: artisan.userId,
         bookingId: booking.id,
         type: NotificationType.BOOKING_REQUESTED,
-        title: 'New booking request',
-        body: `You have a new booking request for "${booking.serviceDescription}" on ${formattedDate}. Review and submit your quote.`,
+        title: pushTitle,
+        body: pushBody,
       },
     });
+    this.notificationsService
+      ?.sendPushToUser(artisan.userId, {
+        title: pushTitle,
+        body: pushBody,
+        data: {
+          bookingId: booking.id,
+          type: NotificationType.BOOKING_REQUESTED,
+        },
+      })
+      .catch((err: Error) =>
+        this.logger.warn(`Push notification failed: ${err.message}`),
+      );
 
     // 2. Email — sends to the artisan's registered email address
     await this.emailService.sendEmail({
@@ -553,6 +670,82 @@ export class BookingsService {
         'Open the FixConnect app to confirm or decline.',
       ].join('\n'),
     });
+  }
+
+  // ─── Auto-cancel expired PENDING / QUOTE_SENT bookings ───────────────────────
+  async expireStaleBookings(): Promise<void> {
+    const cutoff = new Date(Date.now() - QUOTE_RESPONSE_TIMEOUT_MS);
+
+    const [expiredPending, expiredQuoted] = await Promise.all([
+      this.prisma.booking.findMany({
+        where: {
+          status: BookingStatus.PENDING,
+          createdAt: { lt: cutoff },
+        },
+        select: { id: true, customerId: true },
+      }),
+      this.prisma.booking.findMany({
+        where: {
+          status: BookingStatus.QUOTE_SENT,
+          updatedAt: { lt: cutoff },
+        },
+        select: {
+          id: true,
+          artisanProfile: { select: { userId: true } },
+        },
+      }),
+    ]);
+
+    for (const b of expiredPending) {
+      await this.cancelExpiredBooking(
+        b.id,
+        b.customerId,
+        'Automatically cancelled: artisan did not submit a quote within 24 hours.',
+      );
+    }
+
+    for (const b of expiredQuoted) {
+      await this.cancelExpiredBooking(
+        b.id,
+        b.artisanProfile.userId,
+        'Automatically cancelled: customer did not respond to the quote within 24 hours.',
+      );
+    }
+  }
+
+  private async cancelExpiredBooking(
+    bookingId: string,
+    notifyUserId: string,
+    reason: string,
+  ): Promise<void> {
+    await this.prisma.booking.update({
+      where: { id: bookingId },
+      data: {
+        status: BookingStatus.CANCELLED,
+        statusReason: reason,
+      },
+    });
+
+    const title = 'Booking automatically cancelled';
+    await this.prisma.notification.create({
+      data: {
+        userId: notifyUserId,
+        bookingId,
+        type: NotificationType.BOOKING_CANCELLED,
+        title,
+        body: reason,
+      },
+    });
+
+    this.notificationsService
+      ?.sendPushToUser(notifyUserId, {
+        title,
+        body: reason,
+        data: { bookingId, type: NotificationType.BOOKING_CANCELLED },
+      })
+      .catch((err: Error) =>
+        this.logger.warn(`Push notification failed: ${err.message}`),
+      );
   }
 
   // ─── Private: ownership check ────────────────────────────────────────────────

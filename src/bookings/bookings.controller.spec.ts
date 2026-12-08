@@ -53,7 +53,7 @@ describe('BookingsController', () => {
     mockService.create.mockResolvedValueOnce(result);
 
     await expect(controller.create('user-1', dto)).resolves.toBe(result);
-    expect(mockService.create).toHaveBeenCalledWith('user-1', dto);
+    expect(mockService.create).toHaveBeenCalledWith('user-1', dto, []);
   });
 
   it('findMine passes customerId to service', async () => {
@@ -91,6 +91,7 @@ describe('BookingsController', () => {
       'b1',
       dto,
       customerPayload,
+      [],
     );
   });
 });

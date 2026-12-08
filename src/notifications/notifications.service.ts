@@ -1,14 +1,60 @@
 import {
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { App, cert, getApps, initializeApp } from 'firebase-admin/app';
+import { getMessaging, Messaging } from 'firebase-admin/messaging';
 import { PrismaService } from '../prisma/prisma.service';
 import { RegisterDeviceTokenDto } from './dto/register-device-token.dto';
 
 @Injectable()
 export class NotificationsService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly logger = new Logger(NotificationsService.name);
+  private firebaseApp: App | null = null;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly configService?: ConfigService,
+  ) {}
+
+  private getMessaging(): Messaging | null {
+    if (this.firebaseApp) return getMessaging(this.firebaseApp);
+
+    const projectId =
+      this.configService?.get<string>('FIREBASE_PROJECT_ID') ??
+      process.env.FIREBASE_PROJECT_ID;
+    const clientEmail =
+      this.configService?.get<string>('FIREBASE_CLIENT_EMAIL') ??
+      process.env.FIREBASE_CLIENT_EMAIL;
+    const rawKey =
+      this.configService?.get<string>('FIREBASE_PRIVATE_KEY') ??
+      process.env.FIREBASE_PRIVATE_KEY;
+
+    if (!projectId || !clientEmail || !rawKey) {
+      return null;
+    }
+
+    const privateKey = rawKey.replace(/\\n/g, '\n');
+
+    const apps = getApps();
+    if (apps.length > 0) {
+      this.firebaseApp = apps[0];
+    } else {
+      this.firebaseApp = initializeApp({
+        credential: cert({
+          projectId,
+          clientEmail,
+          privateKey,
+        }),
+      });
+    }
+
+    return getMessaging(this.firebaseApp);
+  }
 
   // ─── Get my notifications ─────────────────────────────────────────────────────
   // Returns all notifications for the authenticated user, ordered newest first.
@@ -85,5 +131,77 @@ export class NotificationsService {
         platform: dto.platform,
       },
     });
+  }
+
+  // ─── Send FCM push notification to all registered devices of a user ──────────
+  async sendPushToUser(
+    userId: string,
+    payload: {
+      title: string;
+      body: string;
+      data?: Record<string, string>;
+    },
+  ): Promise<void> {
+    const messaging = this.getMessaging();
+    if (!messaging) {
+      this.logger.debug('Firebase credentials not configured — skipping push');
+      return;
+    }
+
+    const devices = await this.prisma.deviceToken.findMany({
+      where: { userId },
+      select: { token: true },
+    });
+    if (devices.length === 0) {
+      this.logger.warn(`No FCM device tokens registered for user=${userId}`);
+      return;
+    }
+
+    const tokens = devices.map((d) => d.token);
+    const response = await messaging.sendEachForMulticast({
+      tokens,
+      notification: {
+        title: payload.title,
+        body: payload.body,
+      },
+      data: payload.data,
+      android: {
+        priority: 'high',
+        notification: {
+          sound: 'default',
+        },
+      },
+      apns: {
+        payload: {
+          aps: { sound: 'default' },
+        },
+      },
+    });
+    this.logger.log(
+      `FCM push user=${userId} | success=${response.successCount} failure=${response.failureCount}`,
+    );
+
+    const staleTokens: string[] = [];
+    response.responses.forEach((res, idx) => {
+      if (!res.success) {
+        const code = res.error?.code;
+        if (
+          code === 'messaging/registration-token-not-registered' ||
+          code === 'messaging/invalid-registration-token'
+        ) {
+          staleTokens.push(tokens[idx]);
+        } else {
+          this.logger.warn(
+            `FCM send error for user=${userId}: ${res.error?.message}`,
+          );
+        }
+      }
+    });
+
+    if (staleTokens.length > 0) {
+      await this.prisma.deviceToken.deleteMany({
+        where: { token: { in: staleTokens } },
+      });
+    }
   }
 }

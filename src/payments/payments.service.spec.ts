@@ -54,6 +54,7 @@ describe('PaymentsService', () => {
   let prisma: any;
   let paystackGateway: any;
   let stripeGateway: any;
+  let flutterwaveGateway: any;
   let configService: any;
 
   const fakeInitiateResult = {
@@ -97,6 +98,7 @@ describe('PaymentsService', () => {
       verifyBankAccount: jest
         .fn()
         .mockResolvedValue({ accountName: 'Test Name' }),
+      verifyTransaction: jest.fn().mockResolvedValue({ paid: false }),
     };
 
     stripeGateway = {
@@ -111,6 +113,20 @@ describe('PaymentsService', () => {
         amount: 10000,
       }),
       disburseToArtisan: jest.fn().mockResolvedValue({ success: true }),
+      verifyTransaction: jest.fn().mockResolvedValue({ paid: false }),
+    };
+
+    flutterwaveGateway = {
+      initiatePayment: jest.fn().mockResolvedValue(fakeInitiateResult),
+      verifyWebhookSignature: jest.fn().mockReturnValue(true),
+      parseWebhookEvent: jest.fn().mockReturnValue({
+        event: 'charge.completed',
+        reference: 'ref-1',
+        amount: 5000,
+      }),
+      disburseToArtisan: jest.fn().mockResolvedValue({ success: true }),
+      verifyBankAccount: jest.fn().mockResolvedValue({ accountName: 'JOHN DOE' }),
+      verifyTransaction: jest.fn().mockResolvedValue({ paid: false }),
     };
 
     configService = { get: jest.fn().mockReturnValue(5) };
@@ -119,6 +135,7 @@ describe('PaymentsService', () => {
       prisma as unknown as PrismaService,
       paystackGateway,
       stripeGateway,
+      flutterwaveGateway,
       configService,
     );
     // Provide PAYSTACK_GATEWAY / STRIPE_GATEWAY via private injection workaround
