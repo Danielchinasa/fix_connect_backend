@@ -66,3 +66,8 @@ uploads/**/*
 
 # Postman collection — local dev tool, not part of the source
 FixConnect.postman_collection.json
+# Secrets & keys
+*firebase-adminsdk*.json
+*.pem
+*.p12
+*.key
