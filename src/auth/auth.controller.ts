@@ -8,6 +8,7 @@ import {
   Request,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { AuthService } from './auth.service';
 import { SignupDto } from './dto/signup.dto';
 import { LoginDto } from './dto/login.dto';
@@ -23,16 +24,19 @@ import { JwtAuthGuard } from './guards/jwt-auth.guard';
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
+  @Throttle({ short: { limit: 3, ttl: 1000 }, medium: { limit: 10, ttl: 60000 } })
   @Post('signup')
   signup(@Body() dto: SignupDto) {
     return this.authService.signup(dto);
   }
 
+  @Throttle({ short: { limit: 3, ttl: 1000 }, medium: { limit: 10, ttl: 60000 } })
   @Post('login')
   login(@Body() dto: LoginDto) {
     return this.authService.login(dto);
   }
 
+  @Throttle({ short: { limit: 3, ttl: 1000 }, medium: { limit: 20, ttl: 60000 } })
   @Post('refresh')
   refresh(@Body() dto: RefreshTokenDto) {
     return this.authService.refresh(dto.refreshToken);
@@ -51,6 +55,7 @@ export class AuthController {
 
   // ─── OTP: send a code (for email verification or forgot-password) ─────────────
   // Using @HttpCode(200) because we are triggering an action, not creating a resource.
+  @Throttle({ short: { limit: 1, ttl: 5000 }, medium: { limit: 5, ttl: 60000 } })
   @Post('otp/send')
   @HttpCode(HttpStatus.OK)
   sendOtp(@Body() dto: SendOtpDto) {
@@ -58,6 +63,7 @@ export class AuthController {
   }
 
   // ─── OTP: verify email after signup ──────────────────────────────────────────
+  @Throttle({ short: { limit: 2, ttl: 5000 }, medium: { limit: 5, ttl: 60000 } })
   @Post('otp/verify-email')
   @HttpCode(HttpStatus.OK)
   verifyEmail(@Body() dto: VerifyEmailDto) {
@@ -65,6 +71,7 @@ export class AuthController {
   }
 
   // ─── Forgot password: send OTP (shorthand — only requires email) ─────────────
+  @Throttle({ short: { limit: 1, ttl: 5000 }, medium: { limit: 5, ttl: 60000 } })
   @Post('forgot-password')
   @HttpCode(HttpStatus.OK)
   forgotPassword(@Body() dto: ForgotPasswordDto) {
@@ -72,6 +79,7 @@ export class AuthController {
   }
 
   // ─── Reset password: verify OTP and set new password ─────────────────────────
+  @Throttle({ short: { limit: 2, ttl: 5000 }, medium: { limit: 5, ttl: 60000 } })
   @Post('reset-password')
   @HttpCode(HttpStatus.OK)
   resetPassword(@Body() dto: ResetPasswordDto) {

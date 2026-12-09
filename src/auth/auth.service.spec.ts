@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
+import * as bcrypt from 'bcrypt';
 import { AuthService } from './auth.service';
 import { OtpService } from './otp.service';
 import { EmailService } from '../email/email.service';
@@ -134,6 +135,34 @@ describe('AuthService', () => {
 
     expect(otpService.verifyEmailOtp).toHaveBeenCalledWith('user-1', '123456');
     expect(result.user.isVerified).toBe(true);
+    expect(result.accessToken).toBe('token');
+    expect(result.refreshToken).toBe('token');
+  });
+
+  it('returns user and tokens on login for a verified active user', async () => {
+    const passwordHash = await bcrypt.hash('Password123!', 10);
+    prisma.user.findUnique.mockResolvedValue({
+      id: 'user-1',
+      email: 'verified@example.com',
+      phone: '+2348000000000',
+      firstName: 'Ada',
+      lastName: 'Obi',
+      role: 'CUSTOMER',
+      passwordHash,
+      isVerified: true,
+      isActive: true,
+      avatarUrl: null,
+      createdAt: new Date(),
+    });
+    prisma.refreshToken.deleteMany.mockResolvedValue({});
+    prisma.refreshToken.create.mockResolvedValue({});
+
+    const result = await service.login({
+      email: 'verified@example.com',
+      password: 'Password123!',
+    });
+
+    expect(result.user.email).toBe('verified@example.com');
     expect(result.accessToken).toBe('token');
     expect(result.refreshToken).toBe('token');
   });

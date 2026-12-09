@@ -119,7 +119,11 @@ export class PaystackGatewayService implements PaymentGatewayInterface {
       .createHmac('sha512', this.webhookSecret)
       .update(typeof payload === 'string' ? payload : payload.toString())
       .digest('hex');
-    return hash === signature;
+    if (!signature) return false;
+    const expected = Buffer.from(hash, 'utf8');
+    const received = Buffer.from(signature, 'utf8');
+    if (expected.length !== received.length) return false;
+    return crypto.timingSafeEqual(expected, received);
   }
 
   parseWebhookEvent(payload: Buffer | string): {

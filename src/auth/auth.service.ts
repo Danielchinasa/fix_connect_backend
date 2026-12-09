@@ -102,20 +102,12 @@ export class AuthService {
       );
     }
 
-    const code = await this.otpService.generateAndStore(
-      user.id,
-      OTP_PURPOSE.VERIFY_EMAIL,
-    );
-    await this.emailService.sendOtp(
-      user.email,
-      code,
-      OTP_PURPOSE.VERIFY_EMAIL,
-    );
+    const tokens = await this.generateTokens(user.id, user.email, user.role);
+    await this.replaceRefreshToken(user.id, tokens.refreshToken);
 
     return {
       user: this.toSafeUser(user),
-      message:
-        'Account created. Please verify your email with the code sent to your inbox.',
+      ...tokens,
     };
   }
 

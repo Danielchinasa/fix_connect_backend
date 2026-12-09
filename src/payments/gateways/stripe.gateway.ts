@@ -66,8 +66,14 @@ export class StripeGatewayService implements PaymentGatewayInterface {
   }
 
   verifyWebhookSignature(payload: Buffer | string, signature: string): boolean {
-    this.logger.log(
-      '[STUB] Stripe webhook signature check — always passes in stub mode',
+    if (process.env.NODE_ENV === 'production') {
+      this.logger.error(
+        'Stripe webhook rejected: Stripe gateway is not configured for production',
+      );
+      return false;
+    }
+    this.logger.warn(
+      '[STUB] Stripe webhook signature check — bypassed in non-production stub mode',
     );
 
     // TODO: Replace with real Stripe signature check:
