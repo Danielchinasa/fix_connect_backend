@@ -49,12 +49,20 @@ export class AuthService {
       },
     });
 
-    const tokens = await this.generateTokens(user.id, user.email, user.role);
-    await this.replaceRefreshToken(user.id, tokens.refreshToken);
+    const code = await this.otpService.generateAndStore(
+      user.id,
+      OTP_PURPOSE.VERIFY_EMAIL,
+    );
+    await this.emailService.sendOtp(
+      user.email,
+      code,
+      OTP_PURPOSE.VERIFY_EMAIL,
+    );
 
     return {
       user: this.toSafeUser(user),
-      ...tokens,
+      message:
+        'Account created. Please verify your email with the code sent to your inbox.',
     };
   }
 
@@ -94,12 +102,20 @@ export class AuthService {
       );
     }
 
-    const tokens = await this.generateTokens(user.id, user.email, user.role);
-    await this.replaceRefreshToken(user.id, tokens.refreshToken);
+    const code = await this.otpService.generateAndStore(
+      user.id,
+      OTP_PURPOSE.VERIFY_EMAIL,
+    );
+    await this.emailService.sendOtp(
+      user.email,
+      code,
+      OTP_PURPOSE.VERIFY_EMAIL,
+    );
 
     return {
       user: this.toSafeUser(user),
-      ...tokens,
+      message:
+        'Account created. Please verify your email with the code sent to your inbox.',
     };
   }
 
@@ -225,10 +241,18 @@ export class AuthService {
   }
 
   // ─── OTP: verify email address ─────────────────────────────────────────────
-  async verifyEmail(email: string, code: string): Promise<{ message: string }> {
+  async verifyEmail(email: string, code: string) {
     const user = await this.otpService.requireUser(email);
     await this.otpService.verifyEmailOtp(user.id, code);
-    return { message: 'Email verified successfully.' };
+
+    const tokens = await this.generateTokens(user.id, user.email, user.role);
+    await this.replaceRefreshToken(user.id, tokens.refreshToken);
+
+    return {
+      message: 'Email verified successfully.',
+      user: this.toSafeUser({ ...user, isVerified: true }),
+      ...tokens,
+    };
   }
 
   // ─── OTP: reset password ───────────────────────────────────────────────────

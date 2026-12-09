@@ -61,6 +61,7 @@ describe('BookingsService', () => {
     };
     artisanProfile: { findUnique: jest.Mock; update: jest.Mock };
     notification: { create: jest.Mock };
+    user: { findUnique: jest.Mock };
     $transaction: jest.Mock;
   };
   let emailService: { sendEmail: jest.Mock };
@@ -77,6 +78,7 @@ describe('BookingsService', () => {
       },
       artisanProfile: { findUnique: jest.fn(), update: jest.fn() },
       notification: { create: jest.fn().mockResolvedValue({}) },
+      user: { findUnique: jest.fn().mockResolvedValue(null) },
       // Simulate $transaction by running the callback with the prisma mock itself.
       // Returns a resolved Promise so the .then() chained in updateStatus works.
       $transaction: jest
@@ -300,6 +302,61 @@ describe('BookingsService', () => {
         where: { id: 'profile-1' },
         data: { completedJobs: { increment: 1 } },
       });
+    });
+
+    it('emails customer when artisan marks booking PENDING_CONFIRMATION', async () => {
+      prisma.booking.findUnique.mockResolvedValueOnce(
+        makeBooking({ status: BookingStatus.IN_PROGRESS }),
+      );
+      prisma.booking.update.mockResolvedValueOnce(
+        makeBooking({ status: BookingStatus.PENDING_CONFIRMATION }),
+      );
+      prisma.artisanProfile.update.mockResolvedValueOnce({});
+      prisma.user.findUnique.mockResolvedValueOnce({
+        email: 'customer@example.com',
+        firstName: 'Ada',
+      });
+
+      await service.updateStatus(
+        'booking-1',
+        { status: BookingStatus.PENDING_CONFIRMATION },
+        artisanUser,
+      );
+      await new Promise((r) => setImmediate(r));
+
+      expect(emailService.sendEmail).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: 'customer@example.com',
+          subject: 'FixConnect – Job Marked as Complete',
+        }),
+      );
+    });
+
+    it('emails artisan when customer confirms booking COMPLETED', async () => {
+      prisma.booking.findUnique.mockResolvedValueOnce(
+        makeBooking({ status: BookingStatus.PENDING_CONFIRMATION }),
+      );
+      prisma.booking.update.mockResolvedValueOnce(
+        makeBooking({ status: BookingStatus.COMPLETED }),
+      );
+      prisma.user.findUnique.mockResolvedValueOnce({
+        email: 'artisan@example.com',
+        firstName: 'Tunde',
+      });
+
+      await service.updateStatus(
+        'booking-1',
+        { status: BookingStatus.COMPLETED },
+        customer,
+      );
+      await new Promise((r) => setImmediate(r));
+
+      expect(emailService.sendEmail).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: 'artisan@example.com',
+          subject: 'FixConnect – Job Confirmed & Payment Released',
+        }),
+      );
     });
   });
 

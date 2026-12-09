@@ -22,6 +22,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BookingStatus, NotificationType, PaymentStatus } from '@prisma/client';
+import { EmailService } from '../email/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -47,6 +48,7 @@ export class PaymentsService {
     private readonly flutterwaveGateway: PaymentGatewayInterface,
     private readonly configService: ConfigService,
     @Optional() private readonly notificationsService?: NotificationsService,
+    @Optional() private readonly emailService?: EmailService,
   ) {
     // Read commission from env; defaults to 5 if not set
     this.commissionPercent = this.configService.get<number>(
@@ -465,13 +467,40 @@ export class PaymentsService {
       return;
     }
 
-    // Find the customer to create the notification
+    // Find the customer and artisan to create notifications
     const booking = await this.prisma.booking.findUnique({
       where: { id: payment.bookingId },
-      select: { customerId: true, status: true },
+      select: {
+        customerId: true,
+        status: true,
+        customer: { select: { email: true, firstName: true, lastName: true } },
+        artisanProfile: {
+          select: {
+            userId: true,
+            user: { select: { email: true, firstName: true } },
+          },
+        },
+      },
     });
 
     if (!booking) return;
+
+    const formattedAmount = `${payment.currency} ${payment.amount.toLocaleString('en-NG')}`;
+    const customerBody =
+      `Your payment of ${formattedAmount} ` +
+      'has been received and held securely. The artisan will begin work shortly.';
+
+    const artisanUserId = booking.artisanProfile?.userId;
+    const customerName = [
+      booking.customer?.firstName,
+      booking.customer?.lastName,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+    const artisanBody =
+      `${customerName || 'The customer'} has paid ${formattedAmount} for your booking. ` +
+      'Funds are held securely in escrow — you can begin work now.';
 
     // Update payment and move CONFIRMED booking -> IN_PROGRESS in a transaction
     await this.prisma.$transaction([
@@ -493,19 +522,28 @@ export class PaymentsService {
           bookingId: payment.bookingId,
           type: NotificationType.PAYMENT_SUCCESS,
           title: 'Payment received',
-          body:
-            `Your payment of ${payment.currency} ${payment.amount.toLocaleString('en-NG')} ` +
-            'has been received and held securely. The artisan will begin work shortly.',
+          body: customerBody,
         },
       }),
+      ...(artisanUserId
+        ? [
+            this.prisma.notification.create({
+              data: {
+                userId: artisanUserId,
+                bookingId: payment.bookingId,
+                type: NotificationType.PAYMENT_SUCCESS,
+                title: 'Customer payment received',
+                body: artisanBody,
+              },
+            }),
+          ]
+        : []),
     ]);
 
     this.notificationsService
       ?.sendPushToUser(booking.customerId, {
         title: 'Payment received',
-        body:
-          `Your payment of ${payment.currency} ${payment.amount.toLocaleString('en-NG')} ` +
-          'has been received and held securely. The artisan will begin work shortly.',
+        body: customerBody,
         data: {
           bookingId: payment.bookingId,
           type: NotificationType.PAYMENT_SUCCESS,
@@ -514,6 +552,65 @@ export class PaymentsService {
       .catch((err: Error) =>
         this.logger.warn(`Push notification failed: ${err.message}`),
       );
+
+    if (artisanUserId) {
+      this.notificationsService
+        ?.sendPushToUser(artisanUserId, {
+          title: 'Customer payment received',
+          body: artisanBody,
+          data: {
+            bookingId: payment.bookingId,
+            type: NotificationType.PAYMENT_SUCCESS,
+          },
+        })
+        .catch((err: Error) =>
+          this.logger.warn(
+            `Artisan push notification failed: ${err.message}`,
+          ),
+        );
+    }
+
+    if (booking.customer?.email) {
+      const greeting = booking.customer.firstName
+        ? `Hi ${booking.customer.firstName},`
+        : 'Hello,';
+      this.emailService
+        ?.sendEmail({
+          to: booking.customer.email,
+          subject: 'FixConnect – Payment Received',
+          text: [
+            greeting,
+            '',
+            customerBody,
+            '',
+            'Thank you for using FixConnect.',
+          ].join('\n'),
+        })
+        .catch((err: Error) =>
+          this.logger.warn(`Customer payment email failed: ${err.message}`),
+        );
+    }
+
+    const artisanEmail = booking.artisanProfile?.user?.email;
+    if (artisanEmail) {
+      const artisanFirstName = booking.artisanProfile?.user?.firstName;
+      const greeting = artisanFirstName ? `Hi ${artisanFirstName},` : 'Hello,';
+      this.emailService
+        ?.sendEmail({
+          to: artisanEmail,
+          subject: 'FixConnect – Customer Payment Received',
+          text: [
+            greeting,
+            '',
+            artisanBody,
+            '',
+            'Open the FixConnect app to view the booking details.',
+          ].join('\n'),
+        })
+        .catch((err: Error) =>
+          this.logger.warn(`Artisan payment email failed: ${err.message}`),
+        );
+    }
 
     this.logger.log(
       `[Payment] Booking ${payment.bookingId} marked HELD | amount=${payment.currency} ${payment.amount}`,

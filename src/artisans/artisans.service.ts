@@ -61,7 +61,9 @@ export class ArtisansService {
   findAll(categoryId?: string) {
     return this.prisma.artisanProfile.findMany({
       where: {
-        user: { isActive: true },
+        isVerified: true,
+        kyc: { status: KycStatus.VERIFIED },
+        user: { isActive: true, isVerified: true },
         ...(categoryId ? { categories: { some: { categoryId } } } : {}),
       },
       include: LIST_INCLUDE,
@@ -76,7 +78,12 @@ export class ArtisansService {
       include: DETAIL_INCLUDE,
     });
 
-    if (!profile || !profile.user) {
+    if (
+      !profile ||
+      !profile.user ||
+      !profile.isVerified ||
+      profile.kyc?.status !== KycStatus.VERIFIED
+    ) {
       throw new NotFoundException(`Artisan profile '${id}' not found`);
     }
 
@@ -201,7 +208,9 @@ export class ArtisansService {
 
     const featured = await this.prisma.artisanProfile.findMany({
       where: {
-        user: { isActive: true },
+        isVerified: true,
+        kyc: { status: KycStatus.VERIFIED },
+        user: { isActive: true, isVerified: true },
         isFeatured: true,
         OR: [{ featuredUntil: null }, { featuredUntil: { gt: now } }],
       },
@@ -216,7 +225,9 @@ export class ArtisansService {
       const featuredIds = featured.map((a) => a.id);
       const topRated = await this.prisma.artisanProfile.findMany({
         where: {
-          user: { isActive: true },
+          isVerified: true,
+          kyc: { status: KycStatus.VERIFIED },
+          user: { isActive: true, isVerified: true },
           id: { notIn: featuredIds },
         },
         include: LIST_INCLUDE,

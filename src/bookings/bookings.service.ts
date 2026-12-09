@@ -522,6 +522,33 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       .catch((err: Error) =>
         this.logger.warn(`Push notification failed: ${err.message}`),
       );
+
+    const customer = await this.prisma.user?.findUnique({
+      where: { id: customerId },
+      select: { email: true, firstName: true },
+    });
+    if (customer?.email) {
+      const greeting = customer.firstName
+        ? `Hi ${customer.firstName},`
+        : 'Hello,';
+      await this.emailService
+        .sendEmail({
+          to: customer.email,
+          subject: 'FixConnect – Job Marked as Complete',
+          text: [
+            greeting,
+            '',
+            body,
+            '',
+            'Open the FixConnect app to confirm or raise a dispute.',
+          ].join('\n'),
+        })
+        .catch((err: Error) =>
+          this.logger.warn(
+            `Pending-confirmation email failed: ${err.message}`,
+          ),
+        );
+    }
   }
 
   // ─── Private: notify artisan that customer confirmed the job ────────────────
@@ -550,6 +577,31 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       .catch((err: Error) =>
         this.logger.warn(`Push notification failed: ${err.message}`),
       );
+
+    const artisan = await this.prisma.user?.findUnique({
+      where: { id: artisanUserId },
+      select: { email: true, firstName: true },
+    });
+    if (artisan?.email) {
+      const greeting = artisan.firstName
+        ? `Hi ${artisan.firstName},`
+        : 'Hello,';
+      await this.emailService
+        .sendEmail({
+          to: artisan.email,
+          subject: 'FixConnect – Job Confirmed & Payment Released',
+          text: [
+            greeting,
+            '',
+            body,
+            '',
+            'Thank you for delivering great service on FixConnect.',
+          ].join('\n'),
+        })
+        .catch((err: Error) =>
+          this.logger.warn(`Job-confirmed email failed: ${err.message}`),
+        );
+    }
   }
 
   // ─── Private: notify customer that artisan has quoted ─────────────────────

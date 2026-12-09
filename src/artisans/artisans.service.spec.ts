@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
+import { KycStatus } from '@prisma/client';
 import { ArtisansService } from './artisans.service';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -73,10 +74,19 @@ describe('ArtisansService', () => {
 
   // ─── findAll ────────────────────────────────────────────────────────────────
   describe('findAll', () => {
-    it('returns profiles ordered by rating', () => {
-      const profiles = [makeProfile()];
+    it('returns profiles ordered by rating and filters to verified artisans', () => {
+      const profiles = [makeProfile({ isVerified: true, kyc: { status: KycStatus.VERIFIED } })];
       prisma.artisanProfile.findMany.mockReturnValueOnce(profiles);
       expect(service.findAll()).toBe(profiles);
+      expect(prisma.artisanProfile.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            isVerified: true,
+            kyc: { status: KycStatus.VERIFIED },
+            user: { isActive: true, isVerified: true },
+          }),
+        }),
+      );
     });
 
     it('passes categoryId filter when provided', () => {
@@ -94,11 +104,22 @@ describe('ArtisansService', () => {
 
   // ─── findOne ────────────────────────────────────────────────────────────────
   describe('findOne', () => {
-    it('returns profile when found', async () => {
-      prisma.artisanProfile.findUnique.mockResolvedValueOnce(makeProfile());
+    it('returns profile when found and KYC verified', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(
+        makeProfile({ isVerified: true, kyc: { status: KycStatus.VERIFIED } }),
+      );
       await expect(service.findOne('profile-1')).resolves.toMatchObject({
         id: 'profile-1',
       });
+    });
+
+    it('throws NotFoundException when artisan is not verified', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(
+        makeProfile({ isVerified: false, kyc: { status: KycStatus.PENDING } }),
+      );
+      await expect(service.findOne('profile-1')).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
     });
 
     it('throws NotFoundException when profile does not exist', async () => {

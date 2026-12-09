@@ -56,6 +56,8 @@ describe('PaymentsService', () => {
   let stripeGateway: any;
   let flutterwaveGateway: any;
   let configService: any;
+  let notificationsService: any;
+  let emailService: any;
 
   const fakeInitiateResult = {
     paymentUrl: 'https://checkout.paystack.com/stub',
@@ -68,7 +70,10 @@ describe('PaymentsService', () => {
 
   beforeEach(() => {
     prisma = {
-      booking: { findUnique: jest.fn() },
+      booking: {
+        findUnique: jest.fn(),
+        update: jest.fn().mockResolvedValue({}),
+      },
       payment: {
         findUnique: jest.fn(),
         findFirst: jest.fn(),
@@ -130,6 +135,12 @@ describe('PaymentsService', () => {
     };
 
     configService = { get: jest.fn().mockReturnValue(5) };
+    notificationsService = {
+      sendPushToUser: jest.fn().mockResolvedValue(undefined),
+    };
+    emailService = {
+      sendEmail: jest.fn().mockResolvedValue(undefined),
+    };
 
     service = new PaymentsService(
       prisma as unknown as PrismaService,
@@ -137,6 +148,8 @@ describe('PaymentsService', () => {
       stripeGateway,
       flutterwaveGateway,
       configService,
+      notificationsService,
+      emailService,
     );
     // Provide PAYSTACK_GATEWAY / STRIPE_GATEWAY via private injection workaround
     // (constructor injection happens above with positional args matching order)
@@ -280,6 +293,66 @@ describe('PaymentsService', () => {
       ).resolves.not.toThrow();
 
       expect(paystackGateway.verifyWebhookSignature).toHaveBeenCalled();
+    });
+
+    it('notifies both customer and artisan via in-app and push notifications on payment', async () => {
+      const payment = makePayment({ status: PaymentStatus.PENDING });
+      prisma.payment.findFirst.mockResolvedValue(payment);
+      prisma.booking.findUnique.mockResolvedValue({
+        customerId: 'user-1',
+        status: BookingStatus.CONFIRMED,
+        customer: {
+          email: 'jane@example.com',
+          firstName: 'Jane',
+          lastName: 'Doe',
+        },
+        artisanProfile: {
+          userId: 'artisan-user-1',
+          user: { email: 'artisan@example.com', firstName: 'Tunde' },
+        },
+      });
+      prisma.payment.update.mockResolvedValue({
+        ...payment,
+        status: PaymentStatus.HELD,
+      });
+
+      await service.handlePaystackWebhook(
+        '{"event":"charge.success","data":{"reference":"ref-1","amount":500000}}',
+        'sig',
+      );
+
+      expect(prisma.notification.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          userId: 'artisan-user-1',
+          bookingId: 'booking-1',
+          title: 'Customer payment received',
+          body: expect.stringContaining('Jane Doe has paid NGN 5,000'),
+        }),
+      });
+      expect(notificationsService.sendPushToUser).toHaveBeenCalledWith(
+        'user-1',
+        expect.objectContaining({ title: 'Payment received' }),
+      );
+      expect(notificationsService.sendPushToUser).toHaveBeenCalledWith(
+        'artisan-user-1',
+        expect.objectContaining({
+          title: 'Customer payment received',
+          body: expect.stringContaining('Jane Doe has paid NGN 5,000'),
+        }),
+      );
+      expect(emailService.sendEmail).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: 'jane@example.com',
+          subject: 'FixConnect – Payment Received',
+        }),
+      );
+      expect(emailService.sendEmail).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: 'artisan@example.com',
+          subject: 'FixConnect – Customer Payment Received',
+          text: expect.stringContaining('Jane Doe has paid NGN 5,000'),
+        }),
+      );
     });
 
     it('throws ForbiddenException when signature is invalid', async () => {

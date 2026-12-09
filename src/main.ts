@@ -9,6 +9,24 @@ async function bootstrap() {
   // like useStaticAssets below.
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
+  // Enable CORS: allow configured origins in production, or reflect origin in dev.
+  const corsOrigins = (process.env.CORS_ORIGINS ?? '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+
+  app.enableCors({
+    origin:
+      corsOrigins.length > 0
+        ? corsOrigins
+        : process.env.NODE_ENV === 'production'
+          ? false
+          : true,
+    credentials: true,
+    methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+  });
+
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,
@@ -25,7 +43,7 @@ async function bootstrap() {
   // A file saved at ./uploads/avatars/avatar-123.jpg is accessible at:
   //   http://localhost:3000/uploads/avatars/avatar-123.jpg
   // Note: static files bypass the /api/v1 prefix intentionally.
-  app.useStaticAssets(join(__dirname, '..', 'uploads'), {
+  app.useStaticAssets(join(process.cwd(), 'uploads'), {
     prefix: '/uploads',
   });
 
