@@ -21,7 +21,9 @@ import { ConversationsModule } from './conversations/conversations.module';
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
-      envFilePath: '.env',
+      envFilePath: process.env.NODE_ENV
+        ? [`.env.${process.env.NODE_ENV}`, '.env']
+        : ['.env'],
     }),
     ThrottlerModule.forRoot([
       {

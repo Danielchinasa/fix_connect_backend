@@ -1,4 +1,4 @@
-import { IsEmail, IsEnum, IsString, MinLength, Matches } from 'class-validator';
+import { IsEmail, IsEnum, IsOptional, IsString, MaxLength, MinLength, Matches } from 'class-validator';
 
 export enum SignupRole {
   CUSTOMER = 'CUSTOMER',
@@ -30,4 +30,9 @@ export class SignupDto {
 
   @IsEnum(SignupRole)
   role!: SignupRole;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  city?: string;
 }

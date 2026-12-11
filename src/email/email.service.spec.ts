@@ -228,4 +228,34 @@ describe('EmailService', () => {
       }),
     );
   });
+
+  it('logs OTP code to console in non-production and hides it in production', async () => {
+    const devService = new EmailService(makeConfig({ NODE_ENV: 'staging' }));
+    jest.spyOn(devService, 'sendEmail').mockResolvedValue(undefined);
+    const devLogSpy = jest
+      .spyOn(
+        (devService as unknown as { logger: { log: jest.Mock } }).logger,
+        'log',
+      )
+      .mockImplementation(() => undefined);
+
+    await devService.sendOtp('daniel@example.com', '4821', 'FORGOT_PASSWORD');
+    expect(devLogSpy).toHaveBeenCalledWith(
+      'OTP code for daniel@example.com (FORGOT_PASSWORD): 4821',
+    );
+
+    const prodService = new EmailService(
+      makeConfig({ NODE_ENV: 'production' }),
+    );
+    jest.spyOn(prodService, 'sendEmail').mockResolvedValue(undefined);
+    const prodLogSpy = jest
+      .spyOn(
+        (prodService as unknown as { logger: { log: jest.Mock } }).logger,
+        'log',
+      )
+      .mockImplementation(() => undefined);
+
+    await prodService.sendOtp('daniel@example.com', '4821', 'FORGOT_PASSWORD');
+    expect(prodLogSpy).not.toHaveBeenCalled();
+  });
 });

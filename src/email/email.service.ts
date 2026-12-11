@@ -175,6 +175,12 @@ export class EmailService {
       'If you did not request this, please ignore this message.',
     ].join('\n');
 
+    const nodeEnv =
+      this.configService?.get<string>('NODE_ENV') ?? process.env.NODE_ENV;
+    if (nodeEnv !== 'production') {
+      this.logger.log(`OTP code for ${email} (${purpose}): ${code}`);
+    }
+
     await this.sendEmail({ to: email, subject, text });
   }
 }

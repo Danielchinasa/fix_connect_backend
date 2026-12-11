@@ -45,6 +45,7 @@ export class AuthService {
         firstName: dto.firstName,
         lastName: dto.lastName,
         role: dto.role as Role,
+        ...(dto.city?.trim() ? { city: dto.city.trim() } : {}),
         passwordHash,
       },
     });
