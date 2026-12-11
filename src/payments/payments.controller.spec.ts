@@ -11,7 +11,7 @@ describe('PaymentsController', () => {
     initiate: jest.Mock;
     getStatus: jest.Mock;
     handlePaystackWebhook: jest.Mock;
-    handleStripeWebhook: jest.Mock;
+    handleFlutterwaveWebhook: jest.Mock;
   };
 
   const mockPayment = {
@@ -29,7 +29,7 @@ describe('PaymentsController', () => {
       initiate: jest.fn().mockResolvedValue(mockPayment),
       getStatus: jest.fn().mockResolvedValue(mockPayment),
       handlePaystackWebhook: jest.fn().mockResolvedValue(undefined),
-      handleStripeWebhook: jest.fn().mockResolvedValue(undefined),
+      handleFlutterwaveWebhook: jest.fn().mockResolvedValue(undefined),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -78,15 +78,15 @@ describe('PaymentsController', () => {
     });
   });
 
-  describe('handleStripeWebhook', () => {
+  describe('handleFlutterwaveWebhook', () => {
     it('calls service and returns { received: true }', async () => {
       const mockReq: any = {
-        rawBody: Buffer.from('{"type":"payment_intent.succeeded"}'),
+        rawBody: Buffer.from('{"event":"charge.completed"}'),
         body: {},
-        headers: { 'stripe-signature': 'sig-xyz' },
+        headers: { 'verif-hash': 'flw-secret' },
       };
-      const result = await controller.handleStripeWebhook(mockReq);
-      expect(service.handleStripeWebhook).toHaveBeenCalled();
+      const result = await controller.handleFlutterwaveWebhook(mockReq);
+      expect(service.handleFlutterwaveWebhook).toHaveBeenCalled();
       expect(result).toEqual({ received: true });
     });
   });

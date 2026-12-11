@@ -222,4 +222,26 @@ export class PaystackGatewayService implements PaymentGatewayInterface {
       return null;
     }
   }
+
+  /**
+   * Refund a Paystack transaction by its reference.
+   * Docs: https://paystack.com/docs/api/refund/#create
+   */
+  async refundPayment(
+    reference: string,
+    amountInSmallestUnit?: number,
+  ): Promise<{ success: boolean; message: string }> {
+    try {
+      await this.post<unknown>('/refund', {
+        transaction: reference,
+        ...(amountInSmallestUnit !== undefined && {
+          amount: amountInSmallestUnit,
+        }),
+      });
+      return { success: true, message: 'Paystack refund initiated' };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { success: false, message };
+    }
+  }
 }

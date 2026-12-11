@@ -285,4 +285,30 @@ export class FlutterwaveGatewayService implements PaymentGatewayInterface {
       return null;
     }
   }
+
+  /**
+   * Refund a Flutterwave transaction by looking up its numeric ID from tx_ref.
+   * Docs: https://developer.flutterwave.com/docs/collecting-payments/refunds
+   */
+  async refundPayment(
+    reference: string,
+    amountInSmallestUnit?: number,
+  ): Promise<{ success: boolean; message: string }> {
+    try {
+      const tx = await this.get<{ id: number; amount: number }>(
+        `/transactions/verify_by_reference?tx_ref=${encodeURIComponent(reference)}`,
+      );
+      const nairaAmount =
+        amountInSmallestUnit !== undefined
+          ? amountInSmallestUnit / 100
+          : tx.amount;
+      await this.post<unknown>(`/transactions/${tx.id}/refund`, {
+        amount: nairaAmount,
+      });
+      return { success: true, message: 'Flutterwave refund initiated' };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { success: false, message };
+    }
+  }
 }

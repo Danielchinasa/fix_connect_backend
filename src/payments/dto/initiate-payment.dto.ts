@@ -2,13 +2,11 @@ import { IsIn, IsOptional, IsString } from 'class-validator';
 
 export class InitiatePaymentDto {
   /**
-   * Currency code. Determines which payment gateway is used:
-   *   NGN  → Paystack or Flutterwave (based on `gateway` field)
-   *   USD / GBP / EUR → Stripe
+   * Currency code. Only NGN is supported (via Paystack or Flutterwave).
    */
   @IsString()
-  @IsIn(['NGN', 'USD', 'GBP', 'EUR'], {
-    message: 'currency must be one of NGN, USD, GBP, EUR',
+  @IsIn(['NGN'], {
+    message: 'currency must be NGN',
   })
   currency: string;
 

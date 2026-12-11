@@ -21,14 +21,18 @@ import {
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { BookingStatus, NotificationType, PaymentStatus } from '@prisma/client';
+import {
+  BookingStatus,
+  NotificationType,
+  PaymentStatus,
+  WithdrawalStatus,
+} from '@prisma/client';
 import { EmailService } from '../email/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   FLUTTERWAVE_GATEWAY,
   PAYSTACK_GATEWAY,
-  STRIPE_GATEWAY,
 } from './gateways/payment-gateway.interface';
 import type { PaymentGatewayInterface } from './gateways/payment-gateway.interface';
 import { InitiatePaymentDto } from './dto/initiate-payment.dto';
@@ -42,8 +46,6 @@ export class PaymentsService {
     private readonly prisma: PrismaService,
     @Inject(PAYSTACK_GATEWAY)
     private readonly paystackGateway: PaymentGatewayInterface,
-    @Inject(STRIPE_GATEWAY)
-    private readonly stripeGateway: PaymentGatewayInterface,
     @Inject(FLUTTERWAVE_GATEWAY)
     private readonly flutterwaveGateway: PaymentGatewayInterface,
     private readonly configService: ConfigService,
@@ -116,15 +118,14 @@ export class PaymentsService {
       );
     }
 
-    // ── 4. Select gateway by currency ────────────────────────────────────────
+    // ── 4. Select gateway (NGN only: Paystack or Flutterwave) ────────────────
     const currency = dto.currency;
+    if (currency !== 'NGN') {
+      throw new BadRequestException('Only NGN currency is currently supported');
+    }
     const gateway = this.selectGateway(currency, dto.gateway);
     const gatewayName =
-      currency === 'NGN'
-        ? dto.gateway === 'FLUTTERWAVE'
-          ? 'FLUTTERWAVE'
-          : 'PAYSTACK'
-        : 'STRIPE';
+      dto.gateway === 'FLUTTERWAVE' ? 'FLUTTERWAVE' : 'PAYSTACK';
 
     // Unique reference we generate (used to reconcile the webhook event)
     const reference = `fc_${bookingId.slice(-8)}_${Date.now()}`;
@@ -257,31 +258,38 @@ export class PaymentsService {
 
     if (event === 'charge.success') {
       await this.markPaymentHeld(reference, amount, 'paystackReference');
-    }
-
-    // Future events to handle:
-    // 'charge.dispute.create'  → flag booking as DISPUTED
-    // 'refund.processed'       → mark as REFUNDED
-  }
-
-  /**
-   * Process an incoming Stripe webhook.
-   * The controller passes the raw body string and the stripe-signature header.
-   * NOTE: For production, Stripe requires the raw Buffer, not a JSON string.
-   * See main.ts for how to enable rawBody: true in NestFactory.
-   */
-  async handleStripeWebhook(payload: string, signature: string): Promise<void> {
-    if (!this.stripeGateway.verifyWebhookSignature(payload, signature)) {
-      throw new ForbiddenException('Invalid Stripe webhook signature');
-    }
-
-    const { event, reference, amount } =
-      this.stripeGateway.parseWebhookEvent(payload);
-    this.logger.log(`[Stripe Webhook] event=${event} | ref=${reference}`);
-
-    if (event === 'payment_intent.succeeded') {
-      // Stripe uses PaymentIntent IDs (pi_...) as the reference stored in paystackReference
-      await this.markPaymentHeld(reference, amount, 'paystackReference');
+    } else if (event === 'transfer.success') {
+      await this.prisma.withdrawal.updateMany({
+        where: { reference },
+        data: { status: WithdrawalStatus.COMPLETED },
+      });
+    } else if (event === 'transfer.failed' || event === 'transfer.reversed') {
+      await this.prisma.withdrawal.updateMany({
+        where: { reference },
+        data: {
+          status: WithdrawalStatus.FAILED,
+          failureReason: `Paystack webhook: ${event}`,
+        },
+      });
+    } else if (event === 'refund.processed') {
+      await this.prisma.payment.updateMany({
+        where: { paystackReference: reference },
+        data: { status: PaymentStatus.REFUNDED, refundedAt: new Date() },
+      });
+    } else if (event === 'charge.dispute.create') {
+      const payment = await this.prisma.payment.findFirst({
+        where: { paystackReference: reference },
+        select: { bookingId: true },
+      });
+      if (payment) {
+        await this.prisma.booking.update({
+          where: { id: payment.bookingId },
+          data: {
+            status: BookingStatus.DISPUTED,
+            statusReason: 'Gateway chargeback/dispute opened',
+          },
+        });
+      }
     }
   }
 
@@ -310,11 +318,38 @@ export class PaymentsService {
       if (status === 'successful' || status === 'completed') {
         await this.markPaymentHeld(reference, amount, 'paystackReference');
       }
+    } else if (event === 'transfer.completed') {
+      const body = JSON.parse(payload) as Record<string, any>;
+      const status = ((body.data?.status as string) ?? '').toUpperCase();
+      if (status === 'SUCCESSFUL') {
+        await this.prisma.withdrawal.updateMany({
+          where: { reference },
+          data: { status: WithdrawalStatus.COMPLETED },
+        });
+      } else if (status === 'FAILED') {
+        await this.prisma.withdrawal.updateMany({
+          where: { reference },
+          data: {
+            status: WithdrawalStatus.FAILED,
+            failureReason: 'Flutterwave transfer failed',
+          },
+        });
+      }
+    } else if (event === 'charge.disputed') {
+      const payment = await this.prisma.payment.findFirst({
+        where: { paystackReference: reference },
+        select: { bookingId: true },
+      });
+      if (payment) {
+        await this.prisma.booking.update({
+          where: { id: payment.bookingId },
+          data: {
+            status: BookingStatus.DISPUTED,
+            statusReason: 'Flutterwave charge dispute opened',
+          },
+        });
+      }
     }
-
-    // Future events:
-    // 'transfer.completed'  → confirm payout reached artisan
-    // 'charge.disputed'     → flag booking as DISPUTED
   }
 
   /**
@@ -337,12 +372,11 @@ export class PaymentsService {
   }
 
   /**
-   * Disburse the booking amount (minus platform commission) to the artisan.
-   * Called automatically by BookingsService when a booking is marked COMPLETED.
-   * Uses fire-and-forget in BookingsService so a gateway error never blocks the status update.
+   * Release escrow funds for a completed booking into the artisan's available
+   * earnings balance (wallet). The artisan can then withdraw to their verified
+   * bank account via POST /artisans/withdrawals.
    */
   async releaseToArtisan(bookingId: string): Promise<void> {
-    // ── 1. Verify payment is in HELD state ───────────────────────────────────
     const payment = await this.prisma.payment.findUnique({
       where: { bookingId },
     });
@@ -361,61 +395,81 @@ export class PaymentsService {
       return;
     }
 
-    // ── 2. Load artisan bank account ─────────────────────────────────────────
-    const booking = await this.prisma.booking.findUnique({
-      where: { id: bookingId },
-      include: {
-        artisanProfile: {
-          include: { bankAccount: true },
-        },
-      },
-    });
-
-    if (!booking?.artisanProfile?.bankAccount?.paystackRecipientCode) {
-      this.logger.warn(
-        `[Release] Artisan has no verified bank account for booking ${bookingId}. ` +
-          'Funds remain HELD until the artisan registers a bank account.',
-      );
-      // In production you'd notify the artisan here to register their account
-      return;
-    }
-
-    // ── 3. Calculate payout after platform commission ────────────────────────
     const commission = (this.commissionPercent / 100) * payment.amount;
     const payout = payment.amount - commission;
 
-    this.logger.log(
-      `[Release] booking=${bookingId} | total=₦${payment.amount} | ` +
-        `commission=${this.commissionPercent}% (₦${commission.toFixed(2)}) | payout=₦${payout.toFixed(2)}`,
-    );
-
-    // ── 4. Call the gateway to transfer funds ────────────────────────────────
-    // Use the same gateway that collected the payment
-    const gateway = this.selectGateway(payment.currency, payment.gateway);
-    const reference = `release_${bookingId.slice(-8)}_${Date.now()}`;
-
-    const result = await gateway.disburseToArtisan({
-      amount: Math.round(payout * 100), // smallest unit
-      currency: payment.currency,
-      recipientCode: booking.artisanProfile.bankAccount.paystackRecipientCode,
-      reference,
-      bookingId,
+    await this.prisma.payment.update({
+      where: { bookingId },
+      data: { status: PaymentStatus.RELEASED, releasedAt: new Date() },
     });
 
-    // ── 5. Update payment status ─────────────────────────────────────────────
-    if (result.success) {
-      await this.prisma.payment.update({
-        where: { bookingId },
-        data: { status: PaymentStatus.RELEASED, releasedAt: new Date() },
-      });
-      this.logger.log(
-        `[Release] Funds released for booking ${bookingId} | transferCode=${result.transferCode}`,
-      );
-    } else {
-      this.logger.error(
-        `[Release] Disbursement FAILED for booking ${bookingId}: ${result.message}`,
-      );
+    this.logger.log(
+      `[Release] Escrow released to artisan balance | booking=${bookingId} | ` +
+        `total=₦${payment.amount} | commission=${this.commissionPercent}% (₦${commission.toFixed(2)}) | net=₦${payout.toFixed(2)}`,
+    );
+  }
+
+  /**
+   * Refund a HELD payment back to the customer (used when a dispute is resolved
+   * in the customer's favor or a paid booking is cancelled by admin).
+   */
+  async refundBooking(bookingId: string, reason?: string): Promise<void> {
+    const payment = await this.prisma.payment.findUnique({
+      where: { bookingId },
+    });
+
+    if (!payment || payment.status !== PaymentStatus.HELD) {
+      return;
     }
+
+    if (payment.paystackReference) {
+      const gateway = this.selectGateway(payment.currency, payment.gateway);
+      if (gateway.refundPayment) {
+        const res = await gateway.refundPayment(
+          payment.paystackReference,
+          Math.round(payment.amount * 100),
+        );
+        if (!res.success) {
+          throw new BadRequestException(`Gateway refund failed: ${res.message}`);
+        }
+      }
+    }
+
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      select: { customerId: true },
+    });
+
+    await this.prisma.payment.update({
+      where: { bookingId },
+      data: { status: PaymentStatus.REFUNDED, refundedAt: new Date() },
+    });
+
+    if (booking) {
+      const body =
+        reason?.trim() ||
+        `Your payment of ${payment.currency} ${payment.amount.toLocaleString('en-NG')} has been refunded.`;
+      await this.prisma.notification.create({
+        data: {
+          userId: booking.customerId,
+          bookingId,
+          type: NotificationType.PAYMENT_REFUNDED,
+          title: 'Payment refunded',
+          body,
+        },
+      });
+      this.notificationsService
+        ?.sendPushToUser(booking.customerId, {
+          title: 'Payment refunded',
+          body,
+          data: { bookingId, type: NotificationType.PAYMENT_REFUNDED },
+        })
+        .catch((err: Error) =>
+          this.logger.warn(`Refund push notification failed: ${err.message}`),
+        );
+    }
+
+    this.logger.log(`[Refund] Booking ${bookingId} marked REFUNDED`);
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -423,17 +477,14 @@ export class PaymentsService {
   // ─────────────────────────────────────────────────────────────────────────────
 
   /**
-   * Choose a gateway based on currency and optional gateway preference.
-   * NGN + FLUTTERWAVE → Flutterwave, NGN default → Paystack, other → Stripe.
+   * Choose a gateway (NGN only: Flutterwave or Paystack).
    */
   private selectGateway(
-    currency: string,
+    _currency: string,
     gateway?: string,
   ): PaymentGatewayInterface {
-    if (currency === 'NGN' && gateway === 'FLUTTERWAVE')
-      return this.flutterwaveGateway;
-    if (currency === 'NGN') return this.paystackGateway;
-    return this.stripeGateway;
+    if (gateway === 'FLUTTERWAVE') return this.flutterwaveGateway;
+    return this.paystackGateway;
   }
 
   /**

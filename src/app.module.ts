@@ -16,6 +16,7 @@ import { SavedAddressesModule } from './saved-addresses/saved-addresses.module';
 import { PaymentsModule } from './payments/payments.module';
 import { BankAccountsModule } from './bank-accounts/bank-accounts.module';
 import { ConversationsModule } from './conversations/conversations.module';
+import { AdminModule } from './admin/admin.module';
 
 @Module({
   imports: [
@@ -49,6 +50,7 @@ import { ConversationsModule } from './conversations/conversations.module';
     PaymentsModule,
     BankAccountsModule,
     ConversationsModule,
+    AdminModule,
   ],
   controllers: [AppController],
   providers: [

@@ -4,6 +4,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
@@ -11,6 +12,8 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { KycStatus, PaymentStatus, WithdrawalStatus } from '@prisma/client';
+import { PAYSTACK_GATEWAY } from '../payments/gateways/payment-gateway.interface';
+import type { PaymentGatewayInterface } from '../payments/gateways/payment-gateway.interface';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateArtisanProfileDto } from './dto/create-artisan-profile.dto';
 import { CreateWithdrawalDto } from './dto/create-withdrawal.dto';
@@ -53,6 +56,9 @@ export class ArtisansService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly configService?: ConfigService,
+    @Optional()
+    @Inject(PAYSTACK_GATEWAY)
+    private readonly paystackGateway?: PaymentGatewayInterface,
   ) {}
 
   // ─── Public: list all artisans ───────────────────────────────────────────────
@@ -333,6 +339,27 @@ export class ArtisansService {
   async upsertPayoutAccount(userId: string, dto: UpsertPayoutAccountDto) {
     const profile = await this.findMyProfile(userId);
 
+    let verifiedAccountName = dto.accountName;
+    let recipientCode: string | null = null;
+    let isVerified = false;
+
+    if (dto.bankCode && this.paystackGateway) {
+      const resolved = await this.paystackGateway.verifyBankAccount({
+        accountNumber: dto.accountNumber,
+        bankCode: dto.bankCode,
+      });
+      verifiedAccountName = resolved.accountName;
+
+      const recipient = await this.paystackGateway.createRecipient({
+        name: verifiedAccountName,
+        accountNumber: dto.accountNumber,
+        bankCode: dto.bankCode,
+        currency: 'NGN',
+      });
+      recipientCode = recipient.recipientCode;
+      isVerified = true;
+    }
+
     return this.prisma.artisanBankAccount.upsert({
       where: { artisanProfileId: profile.id },
       create: {
@@ -340,15 +367,17 @@ export class ArtisansService {
         bankName: dto.bankName,
         bankCode: dto.bankCode ?? null,
         accountNumber: dto.accountNumber,
-        accountName: dto.accountName,
-        isVerified: Boolean(dto.bankCode),
+        accountName: verifiedAccountName,
+        paystackRecipientCode: recipientCode,
+        isVerified,
       },
       update: {
         bankName: dto.bankName,
-        bankCode: dto.bankCode ?? undefined,
+        bankCode: dto.bankCode ?? null,
         accountNumber: dto.accountNumber,
-        accountName: dto.accountName,
-        isVerified: dto.bankCode ? true : undefined,
+        accountName: verifiedAccountName,
+        paystackRecipientCode: recipientCode,
+        isVerified,
       },
       select: {
         id: true,
@@ -428,7 +457,15 @@ export class ArtisansService {
       );
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    if (!bankAccount.paystackRecipientCode) {
+      throw new BadRequestException(
+        'Your payout bank account is not verified for transfers. Please re-save it with a valid bank code.',
+      );
+    }
+
+    const reference = `wd_${profile.id.slice(-6)}_${Date.now()}`;
+
+    const withdrawal = await this.prisma.$transaction(async (tx) => {
       const { availableBalance } = await this.computeEarningsForProfile(
         profile.id,
         tx,
@@ -448,8 +485,8 @@ export class ArtisansService {
           bankCode: bankAccount.bankCode,
           accountNumber: bankAccount.accountNumber,
           accountName: bankAccount.accountName,
-          status: WithdrawalStatus.PENDING,
-          reference: `wd_${profile.id.slice(-6)}_${Date.now()}`,
+          status: WithdrawalStatus.PROCESSING,
+          reference,
         },
         select: {
           id: true,
@@ -462,6 +499,60 @@ export class ArtisansService {
         },
       });
     });
+
+    if (!this.paystackGateway) {
+      return withdrawal;
+    }
+
+    try {
+      const result = await this.paystackGateway.disburseToArtisan({
+        amount: Math.round(dto.amount * 100), // kobo
+        currency: 'NGN',
+        recipientCode: bankAccount.paystackRecipientCode,
+        reference,
+        bookingId: withdrawal.id,
+      });
+
+      if (!result.success) {
+        await this.prisma.withdrawal.update({
+          where: { id: withdrawal.id },
+          data: {
+            status: WithdrawalStatus.FAILED,
+            failureReason: result.message,
+          },
+        });
+        throw new BadRequestException(
+          `Withdrawal transfer failed: ${result.message}`,
+        );
+      }
+
+      return this.prisma.withdrawal.update({
+        where: { id: withdrawal.id },
+        data: { status: WithdrawalStatus.COMPLETED },
+        select: {
+          id: true,
+          amount: true,
+          bankName: true,
+          accountNumber: true,
+          accountName: true,
+          status: true,
+          createdAt: true,
+        },
+      });
+    } catch (err) {
+      if (err instanceof BadRequestException) {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : 'Transfer failed';
+      await this.prisma.withdrawal.update({
+        where: { id: withdrawal.id },
+        data: {
+          status: WithdrawalStatus.FAILED,
+          failureReason: message,
+        },
+      });
+      throw new BadRequestException(`Withdrawal transfer failed: ${message}`);
+    }
   }
 
   async getWithdrawals(userId: string) {

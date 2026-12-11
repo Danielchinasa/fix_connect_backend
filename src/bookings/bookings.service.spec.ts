@@ -283,19 +283,19 @@ describe('BookingsService', () => {
       ).rejects.toBeInstanceOf(NotFoundException);
     });
 
-    it('increments artisan completedJobs when marked PENDING_CONFIRMATION', async () => {
+    it('increments artisan completedJobs when customer marks booking COMPLETED', async () => {
       prisma.booking.findUnique.mockResolvedValueOnce(
-        makeBooking({ status: BookingStatus.IN_PROGRESS }),
+        makeBooking({ status: BookingStatus.PENDING_CONFIRMATION }),
       );
       prisma.booking.update.mockResolvedValueOnce(
-        makeBooking({ status: BookingStatus.PENDING_CONFIRMATION }),
+        makeBooking({ status: BookingStatus.COMPLETED }),
       );
       prisma.artisanProfile.update.mockResolvedValueOnce({});
 
       await service.updateStatus(
         'booking-1',
-        { status: BookingStatus.PENDING_CONFIRMATION },
-        artisanUser,
+        { status: BookingStatus.COMPLETED },
+        customer,
       );
 
       expect(prisma.artisanProfile.update).toHaveBeenCalledWith({

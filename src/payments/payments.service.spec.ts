@@ -7,10 +7,7 @@ import {
 } from '@nestjs/common';
 import { BookingStatus, PaymentStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import {
-  PAYSTACK_GATEWAY,
-  STRIPE_GATEWAY,
-} from './gateways/payment-gateway.interface';
+import { PAYSTACK_GATEWAY } from './gateways/payment-gateway.interface';
 import { PaymentsService } from './payments.service';
 
 // ─── Shared Fixtures ──────────────────────────────────────────────────────────
@@ -53,7 +50,6 @@ describe('PaymentsService', () => {
   let service: PaymentsService;
   let prisma: any;
   let paystackGateway: any;
-  let stripeGateway: any;
   let flutterwaveGateway: any;
   let configService: any;
   let notificationsService: any;
@@ -106,21 +102,6 @@ describe('PaymentsService', () => {
       verifyTransaction: jest.fn().mockResolvedValue({ paid: false }),
     };
 
-    stripeGateway = {
-      initiatePayment: jest.fn().mockResolvedValue({
-        paymentUrl: 'https://checkout.stripe.com/stub',
-        gatewayReference: 'pi_stub',
-      }),
-      verifyWebhookSignature: jest.fn().mockReturnValue(true),
-      parseWebhookEvent: jest.fn().mockReturnValue({
-        event: 'payment_intent.succeeded',
-        reference: 'pi_stub',
-        amount: 10000,
-      }),
-      disburseToArtisan: jest.fn().mockResolvedValue({ success: true }),
-      verifyTransaction: jest.fn().mockResolvedValue({ paid: false }),
-    };
-
     flutterwaveGateway = {
       initiatePayment: jest.fn().mockResolvedValue(fakeInitiateResult),
       verifyWebhookSignature: jest.fn().mockReturnValue(true),
@@ -145,16 +126,12 @@ describe('PaymentsService', () => {
     service = new PaymentsService(
       prisma as unknown as PrismaService,
       paystackGateway,
-      stripeGateway,
       flutterwaveGateway,
       configService,
       notificationsService,
       emailService,
     );
-    // Provide PAYSTACK_GATEWAY / STRIPE_GATEWAY via private injection workaround
-    // (constructor injection happens above with positional args matching order)
     void PAYSTACK_GATEWAY; // suppress unused import lint
-    void STRIPE_GATEWAY;
   });
 
   // ─── initiate ────────────────────────────────────────────────────────────────
@@ -174,17 +151,29 @@ describe('PaymentsService', () => {
       expect(result).toEqual(expect.objectContaining({ gateway: 'PAYSTACK' }));
     });
 
-    it('uses Stripe for USD bookings', async () => {
+    it('uses Flutterwave for NGN bookings when gateway is FLUTTERWAVE', async () => {
       prisma.booking.findUnique.mockResolvedValue(makeBooking());
       prisma.payment.findUnique.mockResolvedValue(null);
       prisma.payment.upsert.mockResolvedValue(
-        makePayment({ currency: 'USD', gateway: 'STRIPE' }),
+        makePayment({ currency: 'NGN', gateway: 'FLUTTERWAVE' }),
       );
 
-      await service.initiate('user-1', 'booking-1', { currency: 'USD' });
+      await service.initiate('user-1', 'booking-1', {
+        currency: 'NGN',
+        gateway: 'FLUTTERWAVE',
+      });
 
-      expect(stripeGateway.initiatePayment).toHaveBeenCalled();
+      expect(flutterwaveGateway.initiatePayment).toHaveBeenCalled();
       expect(paystackGateway.initiatePayment).not.toHaveBeenCalled();
+    });
+
+    it('throws BadRequestException for unsupported currencies', async () => {
+      prisma.booking.findUnique.mockResolvedValue(makeBooking());
+      prisma.payment.findUnique.mockResolvedValue(null);
+
+      await expect(
+        service.initiate('user-1', 'booking-1', { currency: 'USD' }),
+      ).rejects.toBeInstanceOf(BadRequestException);
     });
 
     it('throws NotFoundException when booking does not exist', async () => {
@@ -383,20 +372,7 @@ describe('PaymentsService', () => {
       expect(paystackGateway.disburseToArtisan).not.toHaveBeenCalled();
     });
 
-    it('skips when artisan has no bank account', async () => {
-      prisma.payment.findUnique.mockResolvedValue(
-        makePayment({ status: PaymentStatus.HELD }),
-      );
-      prisma.booking.findUnique.mockResolvedValue(
-        makeBooking({ artisanProfile: { bankAccount: null } }),
-      );
-      await expect(
-        service.releaseToArtisan('booking-1'),
-      ).resolves.not.toThrow();
-      expect(paystackGateway.disburseToArtisan).not.toHaveBeenCalled();
-    });
-
-    it('disburses 95% of amount when artisan has a bank account', async () => {
+    it('marks HELD payment as RELEASED for artisan earnings balance', async () => {
       prisma.payment.findUnique.mockResolvedValue(
         makePayment({
           status: PaymentStatus.HELD,
@@ -404,26 +380,13 @@ describe('PaymentsService', () => {
           currency: 'NGN',
         }),
       );
-      prisma.booking.findUnique.mockResolvedValue(
-        makeBooking({
-          artisanProfile: {
-            bankAccount: { paystackRecipientCode: 'RCP_abc' },
-          },
-        }),
-      );
       prisma.payment.update.mockResolvedValue({});
 
       await service.releaseToArtisan('booking-1');
 
-      expect(paystackGateway.disburseToArtisan).toHaveBeenCalledWith(
-        expect.objectContaining({
-          recipientCode: 'RCP_abc',
-          // 5000 * 0.95 = 4750 NGN = 475000 kobo
-          amount: 475000,
-        }),
-      );
       expect(prisma.payment.update).toHaveBeenCalledWith(
         expect.objectContaining({
+          where: { bookingId: 'booking-1' },
           data: expect.objectContaining({ status: PaymentStatus.RELEASED }),
         }),
       );

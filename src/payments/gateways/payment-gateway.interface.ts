@@ -6,7 +6,6 @@
 
 // Injection tokens used with @Inject() to choose which gateway to receive
 export const PAYSTACK_GATEWAY = 'PAYSTACK_GATEWAY';
-export const STRIPE_GATEWAY = 'STRIPE_GATEWAY';
 export const FLUTTERWAVE_GATEWAY = 'FLUTTERWAVE_GATEWAY';
 
 // ─── Input / Output shapes ────────────────────────────────────────────────────
@@ -122,4 +121,12 @@ export interface PaymentGatewayInterface {
   verifyTransaction(
     reference: string,
   ): Promise<{ paid: boolean; amount: number } | null>;
+
+  /**
+   * Refund a captured transaction back to the customer.
+   */
+  refundPayment?(
+    reference: string,
+    amountInSmallestUnit?: number,
+  ): Promise<{ success: boolean; message: string }>;
 }

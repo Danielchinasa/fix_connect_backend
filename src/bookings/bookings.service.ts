@@ -8,7 +8,12 @@ import {
   OnModuleInit,
   Optional,
 } from '@nestjs/common';
-import { BookingStatus, NotificationType, Role } from '@prisma/client';
+import {
+  BookingStatus,
+  NotificationType,
+  PaymentStatus,
+  Role,
+} from '@prisma/client';
 import { EmailService } from '../email/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -144,6 +149,28 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException(
         `You already have an active booking with this artisan (status: ${activeBooking.status}). ` +
           `Complete or cancel it before making a new request.`,
+      );
+    }
+
+    // Prevent double-booking the artisan for the same date and time slot
+    const conflictingSlot = await this.prisma.booking.findFirst({
+      where: {
+        artisanProfileId: dto.artisanProfileId,
+        scheduledDate: new Date(dto.scheduledDate),
+        timeSlot: dto.timeSlot,
+        status: {
+          in: [
+            BookingStatus.CONFIRMED,
+            BookingStatus.IN_PROGRESS,
+            BookingStatus.PENDING_CONFIRMATION,
+          ],
+        },
+      },
+      select: { id: true },
+    });
+    if (conflictingSlot) {
+      throw new BadRequestException(
+        'This artisan is already booked for the selected date and time slot.',
       );
     }
 
@@ -440,10 +467,8 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
           include: BOOKING_INCLUDE,
         });
 
-        // When the artisan marks the job PENDING_CONFIRMATION, increment their
-        // completed-jobs counter optimistically. If the customer later disputes,
-        // an admin can manually adjust.
-        if (dto.status === BookingStatus.PENDING_CONFIRMATION) {
+        // Increment completedJobs only when the customer confirms COMPLETED
+        if (dto.status === BookingStatus.COMPLETED) {
           await tx.artisanProfile.update({
             where: { id: booking.artisanProfileId },
             data: { completedJobs: { increment: 1 } },
@@ -728,25 +753,38 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
   async expireStaleBookings(): Promise<void> {
     const cutoff = new Date(Date.now() - QUOTE_RESPONSE_TIMEOUT_MS);
 
-    const [expiredPending, expiredQuoted] = await Promise.all([
-      this.prisma.booking.findMany({
-        where: {
-          status: BookingStatus.PENDING,
-          createdAt: { lt: cutoff },
-        },
-        select: { id: true, customerId: true },
-      }),
-      this.prisma.booking.findMany({
-        where: {
-          status: BookingStatus.QUOTE_SENT,
-          updatedAt: { lt: cutoff },
-        },
-        select: {
-          id: true,
-          artisanProfile: { select: { userId: true } },
-        },
-      }),
-    ]);
+    const [expiredPending, expiredQuoted, expiredUnpaidConfirmed] =
+      await Promise.all([
+        this.prisma.booking.findMany({
+          where: {
+            status: BookingStatus.PENDING,
+            createdAt: { lt: cutoff },
+          },
+          select: { id: true, customerId: true },
+        }),
+        this.prisma.booking.findMany({
+          where: {
+            status: BookingStatus.QUOTE_SENT,
+            updatedAt: { lt: cutoff },
+          },
+          select: {
+            id: true,
+            artisanProfile: { select: { userId: true } },
+          },
+        }),
+        this.prisma.booking.findMany({
+          where: {
+            status: BookingStatus.CONFIRMED,
+            updatedAt: { lt: cutoff },
+            NOT: {
+              payment: {
+                status: { in: [PaymentStatus.HELD, PaymentStatus.RELEASED] },
+              },
+            },
+          },
+          select: { id: true, customerId: true },
+        }),
+      ]);
 
     for (const b of expiredPending) {
       await this.cancelExpiredBooking(
@@ -761,6 +799,14 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
         b.id,
         b.artisanProfile.userId,
         'Automatically cancelled: customer did not respond to the quote within 24 hours.',
+      );
+    }
+
+    for (const b of expiredUnpaidConfirmed) {
+      await this.cancelExpiredBooking(
+        b.id,
+        b.customerId,
+        'Automatically cancelled: payment was not completed within 24 hours.',
       );
     }
   }

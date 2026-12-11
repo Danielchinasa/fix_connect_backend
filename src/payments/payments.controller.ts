@@ -113,27 +113,6 @@ export class PaymentsController {
   }
 
   /**
-   * POST /payments/webhook/stripe
-   * Stripe calls this URL when a payment event occurs (e.g. payment_intent.succeeded).
-   * The stripe-signature header is verified inside the service.
-   *
-   * Setup in Stripe dashboard: Developers → Webhooks → Add endpoint
-   *
-   * NOTE: Stripe REQUIRES the raw body Buffer for signature verification.
-   * Enable rawBody: true in main.ts NestFactory options.
-   */
-  @SkipThrottle()
-  @Post('webhook/stripe')
-  @HttpCode(HttpStatus.OK)
-  async handleStripeWebhook(@Req() req: RawBodyRequest<Request>) {
-    const payload: string = req.rawBody?.toString() ?? JSON.stringify(req.body);
-    const signature = (req.headers['stripe-signature'] as string) ?? '';
-
-    await this.paymentsService.handleStripeWebhook(payload, signature);
-    return { received: true };
-  }
-
-  /**
    * POST /payments/webhook/flutterwave
    * Flutterwave calls this when a charge event occurs (e.g. charge.completed).
    * The `verif-hash` header is verified inside the service against FLW_WEBHOOK_SECRET.
