@@ -17,6 +17,7 @@ describe('EmailService', () => {
     delete process.env.SMTP_USER;
     delete process.env.SMTP_PASS;
     delete process.env.RESEND_API_KEY;
+    delete process.env.BREVO_API_KEY;
     delete process.env.EMAIL_FROM;
     delete process.env.NODE_ENV;
     jest.clearAllMocks();
@@ -63,7 +64,7 @@ describe('EmailService', () => {
         subject: 'Test',
         text: 'Hello',
       }),
-    ).rejects.toThrow('set SMTP_USER/SMTP_PASS or RESEND_API_KEY in production');
+    ).rejects.toThrow('BREVO_API_KEY, SMTP_USER/SMTP_PASS or RESEND_API_KEY in production');
   });
 
   it('sends email via SMTP (Gmail default) when SMTP_USER and SMTP_PASS are set', async () => {
@@ -101,6 +102,46 @@ describe('EmailService', () => {
       to: 'danielchinasa.dev@gmail.com',
       subject: 'OTP Code',
       text: 'Your code is 123456',
+    });
+  });
+
+  it('sends email via Brevo API when BREVO_API_KEY is configured (takes priority over SMTP)', async () => {
+    const fetchMock = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 201,
+      text: jest.fn().mockResolvedValue('{"messageId":"x"}'),
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const service = new EmailService(
+      makeConfig({
+        BREVO_API_KEY: 'xkeysib-test',
+        SMTP_USER: 'cornerpisltd@gmail.com',
+        SMTP_PASS: 'ignored',
+        EMAIL_FROM: 'FixConnect <cornerpisltd@gmail.com>',
+      }),
+    );
+
+    await service.sendEmail({
+      to: 'user@example.com',
+      subject: 'OTP',
+      text: 'Code 123456',
+    });
+
+    expect(nodemailer.createTransport).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledWith('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'api-key': 'xkeysib-test',
+        'Content-Type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify({
+        sender: { name: 'FixConnect', email: 'cornerpisltd@gmail.com' },
+        to: [{ email: 'user@example.com' }],
+        subject: 'OTP',
+        textContent: 'Code 123456',
+      }),
     });
   });
 

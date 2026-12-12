@@ -10,6 +10,8 @@ export interface SendEmailOptions {
 
 // ─── EmailService ──────────────────────────────────────────────────────────────
 // Transport priority:
+//  0. Brevo HTTPS API (BREVO_API_KEY) — free 300/day, works on hosts that block
+//     outbound SMTP (e.g. Render free tier). Needs a verified sender address.
 //  1. SMTP / Gmail (SMTP_USER + SMTP_PASS) — 100% free with Gmail App Password
 //     (500 emails/day), sends to any recipient with no custom domain needed.
 //  2. Resend (RESEND_API_KEY) — free 3,000/month, requires a verified domain
@@ -20,6 +22,8 @@ export interface SendEmailOptions {
 export class EmailService {
   private readonly logger = new Logger(EmailService.name);
   private static readonly RESEND_ENDPOINT = 'https://api.resend.com/emails';
+  private static readonly BREVO_ENDPOINT =
+    'https://api.brevo.com/v3/smtp/email';
   private static readonly DEFAULT_FROM = 'FixConnect <onboarding@resend.dev>';
   private smtpTransporter: nodemailer.Transporter | null = null;
 
@@ -33,10 +37,19 @@ export class EmailService {
     const resendApiKey =
       this.configService?.get<string>('RESEND_API_KEY') ??
       process.env.RESEND_API_KEY;
+    const brevoApiKey = (
+      this.configService?.get<string>('BREVO_API_KEY') ??
+      process.env.BREVO_API_KEY
+    )?.trim();
     const configuredFrom =
       this.configService?.get<string>('EMAIL_FROM') ?? process.env.EMAIL_FROM;
     const nodeEnv =
       this.configService?.get<string>('NODE_ENV') ?? process.env.NODE_ENV;
+
+    if (brevoApiKey) {
+      await this.sendViaBrevo(brevoApiKey, configuredFrom, smtpUser, options);
+      return;
+    }
 
     if (smtpUser && smtpPass) {
       await this.sendViaSmtp(
@@ -56,11 +69,62 @@ export class EmailService {
 
     if (nodeEnv === 'production') {
       throw new Error(
-        'Email transport is not configured: set SMTP_USER/SMTP_PASS or RESEND_API_KEY in production.',
+        'Email transport is not configured: set BREVO_API_KEY, SMTP_USER/SMTP_PASS or RESEND_API_KEY in production.',
       );
     }
 
     this.logToConsole(options);
+  }
+
+  private async sendViaBrevo(
+    apiKey: string,
+    configuredFrom: string | undefined,
+    smtpUser: string | undefined,
+    options: SendEmailOptions,
+  ): Promise<void> {
+    // EMAIL_FROM format: "Name <address@domain>" or a bare address. The sender
+    // address must be verified in the Brevo dashboard.
+    const raw = configuredFrom?.includes('resend.dev')
+      ? undefined
+      : configuredFrom;
+    const match = raw?.match(/^\s*(?:"?([^"<]*?)"?\s*)?<([^>]+)>\s*$/);
+    const email = (match ? match[2] : raw ?? smtpUser)?.trim();
+    const name = (match?.[1] ?? '').trim() || 'FixConnect';
+
+    if (!email) {
+      throw new Error(
+        'Brevo requires EMAIL_FROM set to a sender address verified in Brevo.',
+      );
+    }
+
+    const response = await fetch(EmailService.BREVO_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'api-key': apiKey,
+        'Content-Type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify({
+        sender: { name, email },
+        to: [{ email: options.to }],
+        subject: options.subject,
+        textContent: options.text,
+      }),
+    });
+
+    if (!response.ok) {
+      const errorBody = await response.text();
+      this.logger.error(
+        `Failed to send email to ${options.to} via Brevo (${response.status}): ${errorBody}`,
+      );
+      throw new Error(
+        `Failed to send email via Brevo (${response.status}): ${errorBody}`,
+      );
+    }
+
+    this.logger.log(
+      `Email sent to ${options.to} via Brevo | subject="${options.subject}"`,
+    );
   }
 
   private async sendViaSmtp(
