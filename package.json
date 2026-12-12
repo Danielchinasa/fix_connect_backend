@@ -13,7 +13,7 @@
     "start:debug": "nest start --debug --watch",
     "start:staging": "NODE_ENV=staging nest start",
     "start:staging:dev": "NODE_ENV=staging nest start --watch",
-    "start:prod": "NODE_ENV=production node dist/main",
+    "start:prod": "NODE_ENV=production node dist/src/main",
     "db:migrate:staging": "NODE_ENV=staging prisma migrate deploy",
     "db:migrate:prod": "NODE_ENV=production prisma migrate deploy",
     "db:status:staging": "NODE_ENV=staging prisma migrate status",
