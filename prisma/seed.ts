@@ -20,38 +20,40 @@ const prisma = new PrismaClient({
 });
 
 const DEFAULT_CATEGORIES = [
-  {
-    name: 'Plumbing',
-    description: 'Pipe repairs, leak fixes, bathroom and kitchen installations',
-  },
-  {
-    name: 'Electrical',
-    description: 'Wiring, sockets, breaker panels, lighting, and inverter setup',
-  },
-  {
-    name: 'Carpentry',
-    description: 'Furniture repair, doors, cabinets, and custom woodwork',
-  },
-  {
-    name: 'Painting',
-    description: 'Interior and exterior wall painting, priming, and finishing',
-  },
-  {
-    name: 'AC & Appliance Repair',
-    description: 'Air conditioner servicing, fridge, and washing machine repairs',
-  },
-  {
-    name: 'Cleaning',
-    description: 'Home deep cleaning, post-construction, and office cleaning',
-  },
-  {
-    name: 'Masonry & Tiling',
-    description: 'Floor tiling, plastering, brickwork, and waterproofing',
-  },
-  {
-    name: 'Welding & Metalwork',
-    description: 'Gates, burglar bars, railings, and structural fabrication',
-  },
+  { name: "Plumbing", description: "Pipe repairs, leaks, bathroom and kitchen fittings" },
+  { name: "Electrical", description: "Wiring, sockets, lighting, and breaker panels" },
+  { name: "Carpentry", description: "Doors, cabinets, and custom woodwork" },
+  { name: "Painting", description: "Interior and exterior painting and finishing" },
+  { name: "Appliances", description: "AC, fridge, and washing machine repairs" },
+  { name: "Cleaning", description: "Home, office, and post-construction cleaning" },
+  { name: "Tiling", description: "Floor tiling, plastering, and brickwork" },
+  { name: "Welding", description: "Gates, burglar bars, and metal fabrication" },
+  { name: "Generators", description: "Generator servicing, inverter, and solar setup" },
+  { name: "Phone Repair", description: "Phone and laptop screen, battery, and software fixes" },
+  { name: "Tailoring", description: "Custom clothing, alterations, and native wear" },
+  { name: "Hair", description: "Haircuts, braiding, and hair styling" },
+  { name: "Barbing", description: "Haircuts, shaving, and grooming" },
+  { name: "Makeup", description: "Makeup artistry, gele tying, and nails" },
+  { name: "Mechanic", description: "Car servicing, engine, and brake repair" },
+  { name: "Vulcanizer", description: "Tyre repair, replacement, and wheel balancing" },
+  { name: "Auto Electric", description: "Car wiring, alternators, and car AC" },
+  { name: "Car Wash", description: "Car washing, interior cleaning, and polishing" },
+  { name: "POP Ceiling", description: "POP ceiling design and wall finishing" },
+  { name: "Aluminium", description: "Windows, sliding doors, and glass installation" },
+  { name: "Roofing", description: "Roof installation, repairs, and waterproofing" },
+  { name: "Borehole", description: "Borehole drilling, pumps, and water tanks" },
+  { name: "CCTV", description: "CCTV, alarms, electric fencing, and access control" },
+  { name: "DSTV", description: "DSTV and GOtv installation and dish alignment" },
+  { name: "Fumigation", description: "Pest, rodent, and insect control" },
+  { name: "Gardening", description: "Lawn care, garden design, and tree trimming" },
+  { name: "Moving", description: "House moving, truck hire, and goods delivery" },
+  { name: "Catering", description: "Catering, small chops, and event decoration" },
+  { name: "Photography", description: "Event, portrait, and product photo and video" },
+  { name: "Laundry", description: "Washing, ironing, dry cleaning, and pickup" },
+  { name: "Tutoring", description: "Home lessons, exam prep, and skills training" },
+  { name: "Interior", description: "Interior styling, curtains, and upholstery" },
+  { name: "Furniture", description: "Custom sofas, beds, wardrobes, and office furniture" },
+  { name: "Chef", description: "Private chefs, meal prep, and home cooking" },
 ];
 
 async function main() {
