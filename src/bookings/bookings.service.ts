@@ -10,22 +10,30 @@ import {
 } from '@nestjs/common';
 import {
   BookingStatus,
+  DepositStatus,
+  KycStatus,
   NotificationType,
   PaymentStatus,
+  ProtectionClaimStatus,
   Role,
 } from '@prisma/client';
+import {
+  doesBankAccountMatchIdentity,
+  serializeBooking,
+  toMoneyNumber,
+} from '../common/utils/escrow.util';
 import { EmailService } from '../email/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import type { JwtPayload } from '../auth/types/jwt-payload.type';
 import { PaymentsService } from '../payments/payments.service';
+import { AcceptQuoteDto } from './dto/accept-quote.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
+import { CreateProtectionClaimDto } from './dto/create-protection-claim.dto';
 import { SubmitQuoteDto } from './dto/submit-quote.dto';
 import { UpdateBookingStatusDto } from './dto/update-booking-status.dto';
 
 // ─── Booking include shape ────────────────────────────────────────────────────
-// Used consistently across all queries so every booking response
-// carries the same related data.
 const BOOKING_INCLUDE = {
   customer: {
     select: {
@@ -45,13 +53,10 @@ const BOOKING_INCLUDE = {
 } as const;
 
 // ─── Status transition rules ──────────────────────────────────────────────────
-// Defines which statuses each role can set via the generic PATCH .../status
-// endpoint. QUOTE_SENT and CONFIRMED are NOT here because they are set by
-// dedicated endpoints (submitQuote / acceptQuote) with stricter validation.
 const ALLOWED_TRANSITIONS: Record<Role, BookingStatus[]> = {
   [Role.CUSTOMER]: [
     BookingStatus.CANCELLED,
-    BookingStatus.COMPLETED, // Customer confirms job was done well → releases escrow
+    BookingStatus.COMPLETED, // Customer confirms job was done well → releases remaining balance
     BookingStatus.DISPUTED, // Customer disputes the job → admin reviews
   ],
   [Role.ARTISAN]: [
@@ -71,12 +76,17 @@ const TERMINAL_STATUSES = new Set<BookingStatus>([
   BookingStatus.DISPUTED,
 ]);
 
+// ─── Layer 2 Velocity Guard Constant ──────────────────────────────────────────
+// Limit concurrent unreceipted active Materials Advances per artisan to prevent
+// multi-order hit-and-run abuse (no artificial percentage/Naira tier caps).
+const MAX_OPEN_UNRECEIPTED_ADVANCES = 2;
+
 const QUOTE_RESPONSE_TIMEOUT_MS = 24 * 60 * 60 * 1000; // 24 hours
-const EXPIRY_SWEEP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+const AUTO_RELEASE_TIMEOUT_MS = 24 * 60 * 60 * 1000; // 24 hours after completion proof
+const SWEEP_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 
 @Injectable()
 export class BookingsService implements OnModuleInit, OnModuleDestroy {
-  // Logger lets us record notification failures without crashing the request
   private readonly logger = new Logger(BookingsService.name);
   private expiryTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -95,7 +105,19 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
           err instanceof Error ? err.message : err,
         ),
       );
-    }, EXPIRY_SWEEP_INTERVAL_MS);
+      this.autoReleasePendingConfirmations().catch((err: unknown) =>
+        this.logger.error(
+          'Failed to auto-release pending confirmations',
+          err instanceof Error ? err.message : err,
+        ),
+      );
+      this.checkOverdueMaterialProofs().catch((err: unknown) =>
+        this.logger.error(
+          'Failed to run material receipt watchdog',
+          err instanceof Error ? err.message : err,
+        ),
+      );
+    }, SWEEP_INTERVAL_MS);
     this.expiryTimer.unref?.();
   }
 
@@ -107,15 +129,11 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
   }
 
   // ─── Customer: create a booking ───────────────────────────────────────────────
-  // The customer ID comes from the JWT — customers cannot book on behalf of others.
-  // artisanProfileId and categoryId are validated by FK constraints in the DB.
   async create(
     customerId: string,
     dto: CreateBookingDto,
     imageUrls: string[] = [],
   ) {
-    // Fetch the artisan and include their user account so we have their
-    // email and name ready for notifications — one query instead of two.
     const artisan = await this.prisma.artisanProfile.findUnique({
       where: { id: dto.artisanProfileId },
       include: {
@@ -128,8 +146,6 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    // Block duplicate requests: customer already has an active booking with
-    // this artisan if one exists outside the terminal statuses.
     const activeBooking = await this.prisma.booking.findFirst({
       where: {
         customerId,
@@ -152,7 +168,6 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    // Prevent double-booking the artisan for the same date and time slot
     const conflictingSlot = await this.prisma.booking.findFirst({
       where: {
         artisanProfileId: dto.artisanProfileId,
@@ -185,17 +200,10 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
         address: dto.address,
         notes: dto.notes,
         imageUrls,
-        // totalAmount is null until the artisan submits a quote
       },
       include: BOOKING_INCLUDE,
     });
 
-    // ─── Fire notifications (best-effort) ──────────────────────────────────
-    // We do NOT await this — the booking is already saved and the customer
-    // gets their response immediately. If the notification or email fails
-    // (e.g. email provider is down), we log the error but do not throw.
-    // In a production system you would use a job queue (e.g. Bull) here
-    // for guaranteed delivery and automatic retries.
     this.sendBookingNotifications(booking, artisan).catch((err: unknown) =>
       this.logger.error(
         'Failed to send booking notifications',
@@ -203,12 +211,10 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       ),
     );
 
-    return booking;
+    return serializeBooking(booking);
   }
 
-  // ─── Artisan: submit a price quote ───────────────────────────────────────────
-  // Moves the booking from PENDING → QUOTE_SENT and sets totalAmount.
-  // Only the artisan assigned to the booking can call this.
+  // ─── Artisan: submit a quote (Layers 1, 2 & 3 Silent Security) ───────────────
   async submitQuote(
     bookingId: string,
     dto: SubmitQuoteDto,
@@ -217,8 +223,25 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
       include: {
-        artisanProfile: { select: { userId: true } },
-        // We need the customer to send them a notification
+        artisanProfile: {
+          select: {
+            id: true,
+            userId: true,
+            isVerified: true,
+            completedJobs: true,
+            rating: true,
+            withdrawalsHeld: true,
+            user: { select: { firstName: true, lastName: true } },
+            kyc: { select: { status: true, isFlaggedForFraud: true } },
+            bankAccount: {
+              select: {
+                isVerified: true,
+                accountName: true,
+                isBlacklisted: true,
+              },
+            },
+          },
+        },
         customer: { select: { id: true } },
       },
     });
@@ -251,17 +274,157 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
+    // Backwards-compatible when only `quotedAmount` is sent
+    const isLegacyQuoteOnly =
+      dto.laborAmount === undefined && dto.quotedAmount !== undefined;
+    const laborAmount = Number(
+      (isLegacyQuoteOnly ? dto.quotedAmount! : (dto.laborAmount ?? 0)).toFixed(
+        2,
+      ),
+    );
+    const materialsAmount = Number(
+      (isLegacyQuoteOnly ? 0 : (dto.materialsAmount ?? 0)).toFixed(2),
+    );
+
+    if (laborAmount <= 0) {
+      throw new BadRequestException('laborAmount must be greater than 0');
+    }
+    if (materialsAmount < 0) {
+      throw new BadRequestException('materialsAmount cannot be negative');
+    }
+
+    const requiresMaterialDeposit = Boolean(dto.requiresMaterialDeposit);
+    const profile = booking.artisanProfile;
+    const artisanIsVerified = Boolean(profile.isVerified);
+
+    if (requiresMaterialDeposit && materialsAmount > 0) {
+      // ── Layer 1: Mandatory KYC + Verified Payout Bank Name Match Gate ────
+      if (
+        !artisanIsVerified ||
+        profile.kyc?.status !== KycStatus.VERIFIED ||
+        profile.kyc?.isFlaggedForFraud
+      ) {
+        throw new ForbiddenException(
+          'Verified KYC identity (Government ID & Selfie) is required before requesting a Materials Advance.',
+        );
+      }
+
+      if (profile.withdrawalsHeld) {
+        throw new ForbiddenException(
+          'Materials Advances are temporarily disabled while a protection claim is under review.',
+        );
+      }
+
+      if (
+        !profile.bankAccount ||
+        !profile.bankAccount.isVerified ||
+        profile.bankAccount.isBlacklisted
+      ) {
+        throw new ForbiddenException(
+          'A verified payout bank account is required before requesting a Materials Advance.',
+        );
+      }
+
+      const nameMatches = doesBankAccountMatchIdentity(
+        profile.bankAccount.accountName,
+        profile.user?.firstName,
+        profile.user?.lastName,
+      );
+      if (!nameMatches) {
+        throw new ForbiddenException(
+          'Your verified payout bank account name must match your verified KYC identity to request a Materials Advance.',
+        );
+      }
+
+      // ── Layer 3: Overdue Missing Receipt Gate ────────────────────────────
+      const now = new Date();
+      const overdueReceiptCount = await this.prisma.booking.count({
+        where: {
+          artisanProfileId: booking.artisanProfileId,
+          id: { not: bookingId },
+          status: {
+            in: [BookingStatus.IN_PROGRESS, BookingStatus.PENDING_CONFIRMATION],
+          },
+          depositStatus: DepositStatus.RELEASED,
+          depositAmount: { gt: 0 },
+          materialProofDeadline: { lt: now },
+          materialProofUrls: { isEmpty: true },
+        },
+      });
+      if (overdueReceiptCount > 0) {
+        throw new ForbiddenException(
+          'You have an overdue material receipt photo on an active job. Upload the receipt or finish that job before requesting a new Materials Advance.',
+        );
+      }
+
+      // ── Layer 2: Open-Advance Velocity Guard (max 2 unreceipted at once) ─
+      const openUnreceiptedAdvances = await this.prisma.booking.count({
+        where: {
+          artisanProfileId: booking.artisanProfileId,
+          id: { not: bookingId },
+          status: {
+            in: [
+              BookingStatus.QUOTE_SENT,
+              BookingStatus.CONFIRMED,
+              BookingStatus.IN_PROGRESS,
+              BookingStatus.PENDING_CONFIRMATION,
+            ],
+          },
+          depositStatus: {
+            in: [DepositStatus.PENDING, DepositStatus.RELEASED],
+          },
+          depositAmount: { gt: 0 },
+          materialProofUrls: { isEmpty: true },
+        },
+      });
+      if (openUnreceiptedAdvances >= MAX_OPEN_UNRECEIPTED_ADVANCES) {
+        throw new ForbiddenException(
+          `You can have at most ${MAX_OPEN_UNRECEIPTED_ADVANCES} open bookings with unreceipted Materials Advances at a time. Upload receipt photos or complete an active job first.`,
+        );
+      }
+    } else if (requiresMaterialDeposit && !artisanIsVerified) {
+      throw new ForbiddenException(
+        'Verified KYC identity (Government ID & Selfie) is required before requesting a Materials Advance.',
+      );
+    }
+
+    // Server-side authoritative calculation (no artificial percentage/Naira tier caps;
+    // Service Fee / laborAmount NEVER leaves escrow upfront).
+    const effectiveMaterialsAmount =
+      requiresMaterialDeposit && materialsAmount > 0 ? materialsAmount : 0;
+    const depositAmount = effectiveMaterialsAmount;
+    const balanceAmount = laborAmount;
+    const totalAmount = Number(
+      (laborAmount + effectiveMaterialsAmount).toFixed(2),
+    );
+    const depositPercent =
+      totalAmount > 0 ? Math.round((depositAmount / totalAmount) * 100) : 0;
+    const depositStatus =
+      depositAmount > 0 ? DepositStatus.PENDING : DepositStatus.NONE;
+
     const updated = await this.prisma.booking.update({
       where: { id: bookingId },
-      data: { totalAmount: dto.quotedAmount, status: BookingStatus.QUOTE_SENT },
+      data: {
+        totalAmount,
+        laborAmount,
+        materialsAmount: effectiveMaterialsAmount,
+        depositAmount,
+        balanceAmount,
+        depositPercent,
+        materialsDescription: dto.materialsDescription?.trim() || null,
+        allowCustomerMaterials: dto.allowCustomerMaterials ?? true,
+        customerProvidesMaterials: false,
+        depositStatus,
+        status: BookingStatus.QUOTE_SENT,
+      },
       include: BOOKING_INCLUDE,
     });
 
-    // Notify the customer (fire-and-forget)
     this.sendQuoteNotification(
       bookingId,
       booking.customer.id,
-      dto.quotedAmount,
+      totalAmount,
+      depositAmount,
     ).catch((err: unknown) =>
       this.logger.error(
         'Failed to send quote notification',
@@ -269,13 +432,15 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       ),
     );
 
-    return updated;
+    return serializeBooking(updated);
   }
 
   // ─── Customer: accept an artisan's quote ─────────────────────────────────────
-  // Moves the booking from QUOTE_SENT → CONFIRMED.
-  // After this the customer can initiate payment.
-  async acceptQuote(bookingId: string, caller: JwtPayload) {
+  async acceptQuote(
+    bookingId: string,
+    caller: JwtPayload,
+    dto: AcceptQuoteDto = {},
+  ) {
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
       include: {
@@ -311,13 +476,36 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
+    const customerProvidesMaterials = Boolean(dto?.customerProvidesMaterials);
+    if (customerProvidesMaterials && booking.allowCustomerMaterials === false) {
+      throw new BadRequestException(
+        'This artisan does not allow customer-supplied materials for this quote.',
+      );
+    }
+
+    const updateData: Record<string, unknown> = {
+      status: BookingStatus.CONFIRMED,
+    };
+
+    if (customerProvidesMaterials && booking.allowCustomerMaterials !== false) {
+      const labor =
+        toMoneyNumber(booking.laborAmount) > 0
+          ? toMoneyNumber(booking.laborAmount)
+          : (booking.totalAmount ?? 0);
+      updateData.totalAmount = labor;
+      updateData.depositAmount = 0;
+      updateData.depositPercent = 0;
+      updateData.balanceAmount = labor;
+      updateData.depositStatus = DepositStatus.NONE;
+      updateData.customerProvidesMaterials = true;
+    }
+
     const updated = await this.prisma.booking.update({
       where: { id: bookingId },
-      data: { status: BookingStatus.CONFIRMED },
+      data: updateData,
       include: BOOKING_INCLUDE,
     });
 
-    // Notify the artisan (fire-and-forget)
     this.sendQuoteAcceptedNotification(
       bookingId,
       booking.artisanProfile.userId,
@@ -328,30 +516,220 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       ),
     );
 
-    return updated;
+    return serializeBooking(updated);
+  }
+
+  // ─── Artisan: upload 1–3 material proof / receipt images (Layer 3) ──────────
+  async uploadMaterialProof(
+    bookingId: string,
+    imageUrls: string[],
+    note: string | undefined,
+    caller: JwtPayload,
+  ) {
+    if (imageUrls.length < 1 || imageUrls.length > 3) {
+      throw new BadRequestException(
+        'Please upload between 1 and 3 material proof images',
+      );
+    }
+
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        artisanProfile: {
+          select: {
+            userId: true,
+            user: { select: { firstName: true } },
+          },
+        },
+      },
+    });
+    if (!booking)
+      throw new NotFoundException(`Booking '${bookingId}' not found`);
+
+    this.assertAccess(booking, caller);
+    if (caller.role !== Role.ARTISAN) {
+      throw new ForbiddenException(
+        'Only the assigned artisan can upload material proof',
+      );
+    }
+
+    if (
+      booking.status !== BookingStatus.IN_PROGRESS &&
+      booking.status !== BookingStatus.PENDING_CONFIRMATION
+    ) {
+      throw new BadRequestException(
+        `Cannot upload material proof when booking status is ${booking.status}. Booking must be IN_PROGRESS or PENDING_CONFIRMATION.`,
+      );
+    }
+
+    const existingUrls = Array.isArray(booking.materialProofUrls)
+      ? booking.materialProofUrls
+      : [];
+    const updated = await this.prisma.booking.update({
+      where: { id: bookingId },
+      data: {
+        materialProofUrls: [...existingUrls, ...imageUrls],
+        ...(note !== undefined
+          ? { materialProofNote: note.trim() || null }
+          : {}),
+      },
+      include: BOOKING_INCLUDE,
+    });
+
+    const artisanFirstName =
+      booking.artisanProfile.user?.firstName?.trim() || 'Your artisan';
+    this.sendMaterialProofNotification(
+      bookingId,
+      booking.customerId,
+      artisanFirstName,
+    ).catch((err: Error) =>
+      this.logger.warn(
+        `Failed to send MATERIAL_PROOF_UPLOADED notification for booking ${bookingId}: ${err.message}`,
+      ),
+    );
+
+    return serializeBooking(updated);
+  }
+
+  // ─── Customer: file a Deposit Protection Claim (Layer 4) ────────────────────
+  async createProtectionClaim(
+    bookingId: string,
+    dto: CreateProtectionClaimDto,
+    caller: JwtPayload,
+  ) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        artisanProfile: { select: { id: true, userId: true } },
+      },
+    });
+    if (!booking)
+      throw new NotFoundException(`Booking '${bookingId}' not found`);
+
+    if (booking.customerId !== caller.sub) {
+      throw new ForbiddenException(
+        'Only the booking customer can file a protection claim',
+      );
+    }
+
+    if (
+      booking.status !== BookingStatus.IN_PROGRESS &&
+      booking.status !== BookingStatus.PENDING_CONFIRMATION
+    ) {
+      throw new BadRequestException(
+        `Protection claims can only be filed while a booking is IN_PROGRESS or PENDING_CONFIRMATION (current: ${booking.status})`,
+      );
+    }
+
+    if (booking.depositStatus !== DepositStatus.RELEASED) {
+      throw new BadRequestException(
+        'A protection claim requires a released materials deposit.',
+      );
+    }
+
+    const reason = dto.reason.trim();
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      if (tx.$queryRaw) {
+        await tx.$queryRaw`SELECT id FROM "bookings" WHERE id = ${bookingId} FOR UPDATE`;
+      }
+
+      if (typeof tx.booking.updateMany === 'function') {
+        const res = await tx.booking.updateMany({
+          where: {
+            id: bookingId,
+            status: {
+              in: [
+                BookingStatus.IN_PROGRESS,
+                BookingStatus.PENDING_CONFIRMATION,
+              ],
+            },
+            depositStatus: DepositStatus.RELEASED,
+          },
+          data: {
+            status: BookingStatus.DISPUTED,
+            depositStatus: DepositStatus.PROTECTION_CLAIMED,
+            protectionClaimStatus: ProtectionClaimStatus.UNDER_REVIEW,
+            protectionClaimReason: reason,
+            statusReason: reason,
+          },
+        });
+        if (res.count === 0) {
+          throw new BadRequestException(
+            'Unable to open protection claim — booking status or deposit state changed.',
+          );
+        }
+      }
+
+      // Freeze artisan pending withdrawals while claim is under review
+      await tx.artisanProfile.update({
+        where: { id: booking.artisanProfileId },
+        data: {
+          withdrawalsHeld: true,
+          withdrawalsHoldReason: `Pending deposit protection claim on booking ${bookingId}`,
+        },
+      });
+
+      const refreshed =
+        typeof tx.booking.updateMany === 'function'
+          ? await tx.booking.findUnique({
+              where: { id: bookingId },
+              include: BOOKING_INCLUDE,
+            })
+          : await tx.booking.update({
+              where: { id: bookingId },
+              data: {
+                status: BookingStatus.DISPUTED,
+                depositStatus: DepositStatus.PROTECTION_CLAIMED,
+                protectionClaimStatus: ProtectionClaimStatus.UNDER_REVIEW,
+                protectionClaimReason: reason,
+                statusReason: reason,
+              },
+              include: BOOKING_INCLUDE,
+            });
+
+      return refreshed!;
+    });
+
+    this.logger.warn(
+      `[PROTECTION_CLAIM] Booking ${bookingId} claim opened by customer ${booking.customerId}; artisan ${booking.artisanProfileId} withdrawals held`,
+    );
+
+    this.sendProtectionClaimOpenedNotifications(
+      bookingId,
+      booking.customerId,
+      booking.artisanProfile.userId,
+      reason,
+    ).catch((err: Error) =>
+      this.logger.warn(
+        `Failed to send PROTECTION_CLAIM_OPENED notifications: ${err.message}`,
+      ),
+    );
+
+    return serializeBooking(updated);
   }
 
   // ─── Customer: list own bookings ──────────────────────────────────────────────
-  findAllForCustomer(customerId: string) {
-    return this.prisma.booking.findMany({
+  async findAllForCustomer(customerId: string) {
+    const bookings = await this.prisma.booking.findMany({
       where: { customerId },
       include: BOOKING_INCLUDE,
       orderBy: { createdAt: 'desc' },
     });
+    return bookings.map((b) => serializeBooking(b));
   }
 
   // ─── Artisan: list bookings by artisanProfileId ───────────────────────────────
-  findAllForArtisan(artisanProfileId: string) {
-    return this.prisma.booking.findMany({
+  async findAllForArtisan(artisanProfileId: string) {
+    const bookings = await this.prisma.booking.findMany({
       where: { artisanProfileId },
       include: BOOKING_INCLUDE,
       orderBy: { createdAt: 'desc' },
     });
+    return bookings.map((b) => serializeBooking(b));
   }
 
   // ─── Artisan: list bookings by userId (for controller use) ───────────────────
-  // The JWT carries userId, not artisanProfileId. This resolves the profile
-  // first so the controller stays unaware of that mapping.
   async findAllForArtisanByUserId(userId: string) {
     const profile = await this.prisma.artisanProfile.findUnique({
       where: { userId },
@@ -363,7 +741,6 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
   }
 
   // ─── Shared: get a single booking ────────────────────────────────────────────
-  // After fetching, we verify the caller is actually a party to this booking.
   async findOne(id: string, caller: JwtPayload) {
     const booking = await this.prisma.booking.findUnique({
       where: { id },
@@ -373,7 +750,7 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     if (!booking) throw new NotFoundException(`Booking '${id}' not found`);
 
     this.assertAccess(booking, caller);
-    return booking;
+    return serializeBooking(booking);
   }
 
   // ─── Shared: update booking status ───────────────────────────────────────────
@@ -383,9 +760,6 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     caller: JwtPayload,
     proofImageUrls: string[] = [],
   ) {
-    // Include artisanProfile so assertAccess can check artisan ownership.
-    // We only select userId here — we don't need the full profile for a
-    // permission check (BOOKING_INCLUDE is reserved for the final response).
     const booking = await this.prisma.booking.findUnique({
       where: { id },
       include: { artisanProfile: { select: { userId: true } } },
@@ -411,14 +785,37 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
 
     // State-specific transition guards for CUSTOMER
     if (caller.role === Role.CUSTOMER) {
+      if (dto.status === BookingStatus.CANCELLED) {
+        // Mutual Artisan Protection: allowed ONLY while PENDING, QUOTE_SENT, CONFIRMED.
+        // Reject with 400 once IN_PROGRESS (deposit already released / job active).
+        if (
+          booking.status === BookingStatus.IN_PROGRESS ||
+          booking.status === BookingStatus.PENDING_CONFIRMATION ||
+          booking.depositStatus === DepositStatus.RELEASED
+        ) {
+          throw new BadRequestException(
+            'Cannot cancel once payment has been completed and the job is in progress. Please use dispute resolution or open a Deposit Protection Claim.',
+          );
+        }
+
+        const cancellableStatuses = new Set<BookingStatus>([
+          BookingStatus.PENDING,
+          BookingStatus.QUOTE_SENT,
+          BookingStatus.CONFIRMED,
+        ]);
+        if (!cancellableStatuses.has(booking.status)) {
+          throw new BadRequestException(
+            `Cannot cancel a booking with status ${booking.status}`,
+          );
+        }
+      }
+
       if (
-        dto.status === BookingStatus.CANCELLED &&
-        booking.status !== BookingStatus.PENDING &&
-        booking.status !== BookingStatus.QUOTE_SENT &&
-        booking.status !== BookingStatus.CONFIRMED
+        dto.status === BookingStatus.COMPLETED &&
+        booking.status !== BookingStatus.PENDING_CONFIRMATION
       ) {
-        throw new ForbiddenException(
-          `Cannot cancel a booking with status ${booking.status}`,
+        throw new BadRequestException(
+          `Booking must be PENDING_CONFIRMATION before it can be marked COMPLETED (current: ${booking.status})`,
         );
       }
 
@@ -433,12 +830,27 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    const updateData: {
-      status: BookingStatus;
-      statusReason?: string;
-      completionNote?: string;
-      proofImageUrls?: string[];
-    } = {
+    // ─── COMPLETED path: single atomic transaction with row lock + balance release ──
+    if (dto.status === BookingStatus.COMPLETED) {
+      const updated = await this.completeBookingAtomically(
+        id,
+        BookingStatus.PENDING_CONFIRMATION,
+        dto.reason,
+      );
+
+      this.sendJobConfirmedNotification(
+        id,
+        booking.artisanProfile.userId,
+      ).catch((err: Error) =>
+        this.logger.error(
+          `Failed to send job-confirmed notification for booking ${id}: ${err.message}`,
+        ),
+      );
+
+      return serializeBooking(updated);
+    }
+
+    const updateData: Record<string, unknown> = {
       status: dto.status,
     };
 
@@ -455,73 +867,347 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    // ─── Atomic status update ────────────────────────────────────────────────
-    // We use $transaction so the booking update and the artisan counter increment
-    // either both succeed or both fail. Without a transaction, a server crash
-    // between the two writes would leave the data inconsistent.
-    return this.prisma
-      .$transaction(async (tx) => {
-        const updated = await tx.booking.update({
-          where: { id },
-          data: updateData,
-          include: BOOKING_INCLUDE,
-        });
-
-        // Increment completedJobs only when the customer confirms COMPLETED
-        if (dto.status === BookingStatus.COMPLETED) {
-          await tx.artisanProfile.update({
-            where: { id: booking.artisanProfileId },
-            data: { completedJobs: { increment: 1 } },
-          });
-        }
-
-        return updated;
-      })
-      .then((updated) => {
-        // Artisan marked job done → notify customer to confirm or dispute
-        if (dto.status === BookingStatus.PENDING_CONFIRMATION) {
-          this.sendPendingConfirmationNotification(
-            id,
-            booking.customerId,
-          ).catch((err: Error) =>
-            this.logger.error(
-              `Failed to send pending-confirmation notification for booking ${id}: ${err.message}`,
-            ),
-          );
-        }
-
-        // Customer confirmed job is done → release escrow + notify artisan
-        if (dto.status === BookingStatus.COMPLETED) {
-          this.paymentsService
-            .releaseToArtisan(id)
-            .catch((err: Error) =>
-              this.logger.error(
-                `Failed to release payment for booking ${id}: ${err.message}`,
-              ),
-            );
-
-          this.sendJobConfirmedNotification(
-            id,
-            booking.artisanProfile!.userId,
-          ).catch((err: Error) =>
-            this.logger.error(
-              `Failed to send job-confirmed notification for booking ${id}: ${err.message}`,
-            ),
-          );
-        }
-
-        // Customer raised a dispute → notify admin (via log for now)
-        if (dto.status === BookingStatus.DISPUTED) {
-          this.logger.warn(
-            `[DISPUTE] Booking ${id} disputed by customer ${booking.customerId}`,
-          );
-        }
-
-        return updated;
+    const updated = await this.prisma.$transaction(async (tx) => {
+      return tx.booking.update({
+        where: { id },
+        data: updateData,
+        include: BOOKING_INCLUDE,
       });
+    });
+
+    if (dto.status === BookingStatus.PENDING_CONFIRMATION) {
+      this.sendPendingConfirmationNotification(id, booking.customerId).catch(
+        (err: Error) =>
+          this.logger.error(
+            `Failed to send pending-confirmation notification for booking ${id}: ${err.message}`,
+          ),
+      );
+    }
+
+    if (dto.status === BookingStatus.DISPUTED) {
+      this.logger.warn(
+        `[DISPUTE] Booking ${id} disputed by customer ${booking.customerId}`,
+      );
+    }
+
+    return serializeBooking(updated);
   }
 
-  // ─── Private: notify customer that artisan has marked job done ─────────────
+  // ─── Atomic helper: PENDING_CONFIRMATION -> COMPLETED + balanceAmount release ─
+  private async completeBookingAtomically(
+    bookingId: string,
+    expectedStatus: BookingStatus,
+    reason?: string,
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      if (tx.$queryRaw) {
+        await tx.$queryRaw`SELECT id FROM "bookings" WHERE id = ${bookingId} FOR UPDATE`;
+      }
+
+      const current = await tx.booking.findUnique({
+        where: { id: bookingId },
+        select: {
+          id: true,
+          customerId: true,
+          artisanProfileId: true,
+          status: true,
+          depositAmount: true,
+          balanceAmount: true,
+          depositStatus: true,
+          totalAmount: true,
+          artisanProfile: { select: { userId: true } },
+        },
+      });
+
+      if (!current || current.status !== expectedStatus) {
+        throw new BadRequestException(
+          `Booking cannot be completed from status ${current?.status ?? 'UNKNOWN'}`,
+        );
+      }
+
+      const updateData = {
+        status: BookingStatus.COMPLETED,
+        ...(reason ? { statusReason: reason } : {}),
+      };
+
+      if (typeof tx.booking.updateMany === 'function') {
+        const lockRes = await tx.booking.updateMany({
+          where: { id: bookingId, status: expectedStatus },
+          data: updateData,
+        });
+        if (lockRes.count === 0) {
+          throw new BadRequestException('Booking has already been completed');
+        }
+      }
+
+      await tx.artisanProfile.update({
+        where: { id: current.artisanProfileId },
+        data: { completedJobs: { increment: 1 } },
+      });
+
+      if (typeof this.paymentsService.releaseFinalBalanceInTx === 'function') {
+        await this.paymentsService.releaseFinalBalanceInTx(tx, current);
+      } else if (typeof this.paymentsService.releaseToArtisan === 'function') {
+        await this.paymentsService.releaseToArtisan(bookingId);
+      }
+
+      const updated =
+        typeof tx.booking.updateMany === 'function'
+          ? await tx.booking.findUnique({
+              where: { id: bookingId },
+              include: BOOKING_INCLUDE,
+            })
+          : await tx.booking.update({
+              where: { id: bookingId },
+              data: updateData,
+              include: BOOKING_INCLUDE,
+            });
+
+      return updated!;
+    });
+  }
+
+  // ─── 24h Auto-Release Cron for PENDING_CONFIRMATION bookings ─────────────────
+  async autoReleasePendingConfirmations(): Promise<void> {
+    const cutoff = new Date(Date.now() - AUTO_RELEASE_TIMEOUT_MS);
+
+    const eligible = await this.prisma.booking.findMany({
+      where: {
+        status: BookingStatus.PENDING_CONFIRMATION,
+        updatedAt: { lt: cutoff },
+      },
+      select: {
+        id: true,
+        customerId: true,
+        artisanProfile: { select: { userId: true } },
+      },
+    });
+
+    for (const b of eligible) {
+      try {
+        await this.completeBookingAtomically(
+          b.id,
+          BookingStatus.PENDING_CONFIRMATION,
+          'Automatically completed after 24 hours with no dispute.',
+        );
+        await this.sendJobConfirmedNotification(b.id, b.artisanProfile.userId);
+        this.logger.log(
+          `[AutoRelease] Booking ${b.id} auto-completed and remaining escrow balance released`,
+        );
+      } catch (err: unknown) {
+        this.logger.error(
+          `[AutoRelease] Failed to auto-release booking ${b.id}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  // ─── Layer 3 Auto-Watchdog: Overdue Material Proof Receipt Alerts ───────────
+  async checkOverdueMaterialProofs(): Promise<void> {
+    const now = new Date();
+
+    const overdue = await this.prisma.booking.findMany({
+      where: {
+        status: {
+          in: [BookingStatus.IN_PROGRESS, BookingStatus.PENDING_CONFIRMATION],
+        },
+        depositStatus: DepositStatus.RELEASED,
+        depositAmount: { gt: 0 },
+        materialProofDeadline: { lt: now },
+        materialProofUrls: { isEmpty: true },
+        materialProofReminderSentAt: null,
+      },
+      select: {
+        id: true,
+        customerId: true,
+        artisanProfile: {
+          select: {
+            userId: true,
+            user: { select: { firstName: true } },
+          },
+        },
+      },
+    });
+
+    for (const b of overdue) {
+      try {
+        // Atomic mark so concurrent instances never double-alert
+        if (typeof this.prisma.booking.updateMany === 'function') {
+          const marked = await this.prisma.booking.updateMany({
+            where: { id: b.id, materialProofReminderSentAt: null },
+            data: { materialProofReminderSentAt: now },
+          });
+          if (marked.count === 0) continue;
+        }
+
+        const artisanName =
+          b.artisanProfile.user?.firstName?.trim() || 'Your artisan';
+        const customerTitle = 'Material receipt not uploaded yet';
+        const customerBody = `${artisanName} hasn't uploaded material purchase receipt photos yet. Tap to check in or open a 1-tap Deposit Protection Claim.`;
+
+        const artisanTitle = 'Action required: Upload material receipt photo';
+        const artisanBody =
+          'Your material receipt deadline has passed. Upload receipt photos now so your customer is reassured and your materials deposit eligibility stays active.';
+
+        await Promise.all([
+          this.prisma.notification.create({
+            data: {
+              userId: b.customerId,
+              bookingId: b.id,
+              type: NotificationType.MATERIAL_PROOF_OVERDUE,
+              title: customerTitle,
+              body: customerBody,
+            },
+          }),
+          this.prisma.notification.create({
+            data: {
+              userId: b.artisanProfile.userId,
+              bookingId: b.id,
+              type: NotificationType.MATERIAL_PROOF_OVERDUE,
+              title: artisanTitle,
+              body: artisanBody,
+            },
+          }),
+        ]);
+
+        this.notificationsService
+          ?.sendPushToUser(b.customerId, {
+            title: customerTitle,
+            body: customerBody,
+            data: {
+              bookingId: b.id,
+              type: NotificationType.MATERIAL_PROOF_OVERDUE,
+            },
+          })
+          .catch((err: Error) =>
+            this.logger.warn(
+              `Customer MATERIAL_PROOF_OVERDUE push failed: ${err.message}`,
+            ),
+          );
+
+        this.notificationsService
+          ?.sendPushToUser(b.artisanProfile.userId, {
+            title: artisanTitle,
+            body: artisanBody,
+            data: {
+              bookingId: b.id,
+              type: NotificationType.MATERIAL_PROOF_OVERDUE,
+            },
+          })
+          .catch((err: Error) =>
+            this.logger.warn(
+              `Artisan MATERIAL_PROOF_OVERDUE push failed: ${err.message}`,
+            ),
+          );
+
+        this.logger.warn(
+          `[MaterialWatchdog] Overdue material receipt alert sent for booking ${b.id}`,
+        );
+      } catch (err: unknown) {
+        this.logger.error(
+          `[MaterialWatchdog] Failed processing booking ${b.id}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  // ─── Private: notification helpers ───────────────────────────────────────────
+
+  private async sendMaterialProofNotification(
+    bookingId: string,
+    customerId: string,
+    artisanFirstName: string,
+  ): Promise<void> {
+    const title = 'Material receipt uploaded';
+    const body = `${artisanFirstName} bought your materials — tap to view receipt`;
+    await this.prisma.notification.create({
+      data: {
+        userId: customerId,
+        bookingId,
+        type: NotificationType.MATERIAL_PROOF_UPLOADED,
+        title,
+        body,
+      },
+    });
+    this.notificationsService
+      ?.sendPushToUser(customerId, {
+        title,
+        body,
+        data: { bookingId, type: NotificationType.MATERIAL_PROOF_UPLOADED },
+      })
+      .catch((err: Error) =>
+        this.logger.warn(`MATERIAL_PROOF_UPLOADED push failed: ${err.message}`),
+      );
+  }
+
+  private async sendProtectionClaimOpenedNotifications(
+    bookingId: string,
+    customerId: string,
+    artisanUserId: string,
+    reason: string,
+  ): Promise<void> {
+    const customerTitle = 'Protection claim submitted';
+    const customerBody =
+      'Your Deposit Protection Claim is under review. The remaining escrow balance is frozen and artisan withdrawals are paused until resolved.';
+    const artisanTitle = 'Deposit protection claim opened';
+    const artisanBody = `The customer filed a Deposit Protection Claim on booking ${bookingId}. Remaining escrow and withdrawals are temporarily held pending admin review.`;
+    const adminTitle = 'New Deposit Protection Claim';
+    const adminBody = `Protection claim opened on booking ${bookingId}: ${reason}`;
+
+    const admins = this.prisma.user?.findMany
+      ? await this.prisma.user.findMany({
+          where: { role: Role.ADMIN, isActive: true },
+          select: { id: true },
+        })
+      : [];
+
+    const notifications = [
+      {
+        userId: customerId,
+        title: customerTitle,
+        body: customerBody,
+      },
+      {
+        userId: artisanUserId,
+        title: artisanTitle,
+        body: artisanBody,
+      },
+      ...admins.map((a) => ({
+        userId: a.id,
+        title: adminTitle,
+        body: adminBody,
+      })),
+    ];
+
+    await Promise.all(
+      notifications.map((n) =>
+        this.prisma.notification.create({
+          data: {
+            userId: n.userId,
+            bookingId,
+            type: NotificationType.PROTECTION_CLAIM_OPENED,
+            title: n.title,
+            body: n.body,
+          },
+        }),
+      ),
+    );
+
+    for (const n of notifications) {
+      this.notificationsService
+        ?.sendPushToUser(n.userId, {
+          title: n.title,
+          body: n.body,
+          data: { bookingId, type: NotificationType.PROTECTION_CLAIM_OPENED },
+        })
+        .catch((err: Error) =>
+          this.logger.warn(
+            `PROTECTION_CLAIM_OPENED push failed for user ${n.userId}: ${err.message}`,
+          ),
+        );
+    }
+  }
+
   private async sendPendingConfirmationNotification(
     bookingId: string,
     customerId: string,
@@ -542,7 +1228,10 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       ?.sendPushToUser(customerId, {
         title,
         body,
-        data: { bookingId, type: NotificationType.BOOKING_PENDING_CONFIRMATION },
+        data: {
+          bookingId,
+          type: NotificationType.BOOKING_PENDING_CONFIRMATION,
+        },
       })
       .catch((err: Error) =>
         this.logger.warn(`Push notification failed: ${err.message}`),
@@ -569,21 +1258,18 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
           ].join('\n'),
         })
         .catch((err: Error) =>
-          this.logger.warn(
-            `Pending-confirmation email failed: ${err.message}`,
-          ),
+          this.logger.warn(`Pending-confirmation email failed: ${err.message}`),
         );
     }
   }
 
-  // ─── Private: notify artisan that customer confirmed the job ────────────────
   private async sendJobConfirmedNotification(
     bookingId: string,
     artisanUserId: string,
   ): Promise<void> {
     const title = 'Job confirmed — payment released!';
     const body =
-      'The customer has confirmed your work. Your payment has been released to your account.';
+      'The customer has confirmed your work. Your remaining escrow balance has been released to your account.';
     await this.prisma.notification.create({
       data: {
         userId: artisanUserId,
@@ -629,14 +1315,18 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  // ─── Private: notify customer that artisan has quoted ─────────────────────
   private async sendQuoteNotification(
     bookingId: string,
     customerId: string,
-    quotedAmount: number,
+    totalAmount: number,
+    depositAmount = 0,
   ): Promise<void> {
     const title = 'Artisan has quoted a price';
-    const body = `Your artisan has submitted a quote of ₦${quotedAmount.toLocaleString()}. Open the app to accept or decline.`;
+    const depositNote =
+      depositAmount > 0
+        ? ` (includes ₦${depositAmount.toLocaleString()} protected materials deposit)`
+        : '';
+    const body = `Your artisan has submitted a quote of ₦${totalAmount.toLocaleString()}${depositNote}. Open the app to review and accept or decline.`;
     await this.prisma.notification.create({
       data: {
         userId: customerId,
@@ -657,7 +1347,6 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       );
   }
 
-  // ─── Private: notify artisan that customer accepted the quote ───────────────
   private async sendQuoteAcceptedNotification(
     bookingId: string,
     artisanUserId: string,
@@ -685,9 +1374,6 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       );
   }
 
-  // ─── Private: send booking notifications ───────────────────────────────────
-  // Creates an in-app notification record AND sends an email to the artisan.
-  // Runs after the booking is persisted — called fire-and-forget from create().
   private async sendBookingNotifications(
     booking: {
       id: string;
@@ -705,7 +1391,6 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       day: 'numeric',
     });
 
-    // 1. In-app notification — stored in DB, visible in the app's notification list
     const pushTitle = 'New booking request';
     const pushBody = `You have a new booking request for "${booking.serviceDescription}" on ${formattedDate}. Review and submit your quote.`;
     await this.prisma.notification.create({
@@ -730,7 +1415,6 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
         this.logger.warn(`Push notification failed: ${err.message}`),
       );
 
-    // 2. Email — sends to the artisan's registered email address
     await this.emailService.sendEmail({
       to: artisan.user.email,
       subject: 'FixConnect – New Booking Request',
@@ -749,7 +1433,7 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  // ─── Auto-cancel expired PENDING / QUOTE_SENT bookings ───────────────────────
+  // ─── Auto-cancel expired PENDING / QUOTE_SENT / unpaid CONFIRMED bookings ────
   async expireStaleBookings(): Promise<void> {
     const cutoff = new Date(Date.now() - QUOTE_RESPONSE_TIMEOUT_MS);
 
@@ -847,8 +1531,6 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
   }
 
   // ─── Private: ownership check ────────────────────────────────────────────────
-  // Admins can access any booking. Customers and artisans can only access
-  // bookings they are a party to.
   private assertAccess(
     booking: { customerId: string; artisanProfile: { userId: string } },
     caller: JwtPayload,

@@ -32,6 +32,36 @@ enum BookingStatus {
   DISPUTED             // Customer raised a dispute; admin reviews
 }
 
+enum DepositStatus {
+  NONE
+  PENDING             // Quote accepted; releases immediately on customer payment
+  RELEASED            // Credited to artisan available balance upon payment
+  REFUNDED
+  PROTECTION_CLAIMED
+}
+
+enum ProtectionClaimStatus {
+  NONE
+  UNDER_REVIEW
+  APPROVED
+  REFUNDED
+  REJECTED
+}
+
+enum WalletLedgerEntryType {
+  DEPOSIT_RELEASE
+  COMPLETION_RELEASE
+  PROTECTION_CLAWBACK
+  ADMIN_ADJUSTMENT
+}
+
+enum ProtectionReserveEntryType {
+  FEE_ALLOCATION
+  CLAIM_PAYOUT
+  CLAWBACK_RECOVERY
+  ADMIN_TOPUP
+}
+
 enum PaymentStatus {
   PENDING
   HELD
@@ -53,6 +83,11 @@ enum NotificationType {
   BOOKING_CANCELLED
   PAYMENT_SUCCESS
   PAYMENT_REFUNDED
+  DEPOSIT_RELEASED
+  MATERIAL_PROOF_UPLOADED
+  MATERIAL_PROOF_OVERDUE
+  PROTECTION_CLAIM_OPENED
+  PROTECTION_CLAIM_UPDATED
   REVIEW_REQUEST
   MESSAGE_RECEIVED
   PROMO
@@ -89,6 +124,8 @@ model User {
   refreshTokens      RefreshToken[]
   savedAddresses     SavedAddress[]
   deviceTokens       DeviceToken[]
+  auditLogs          AuditLog[]      @relation("AuditLogActor")
+  authoredDisputeNotes BookingDisputeNote[] @relation("DisputeNoteAuthor")
 
   @@map("users")
 }
@@ -140,17 +177,20 @@ model ArtisanProfile {
   rating         Float    @default(0)
   responseTime   String?
   weeklySchedule Json?
+  withdrawalsHeld       Boolean   @default(false)
+  withdrawalsHoldReason String?
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
-  user        User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  bookings    Booking[]         @relation("ArtisanBookings")
-  reviews     Review[]
-  workSamples WorkSample[]
-  categories  ArtisanCategory[]
-  bankAccount ArtisanBankAccount?
-  kyc         ArtisanKyc?
-  withdrawals Withdrawal[]
+  user                User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookings            Booking[]             @relation("ArtisanBookings")
+  reviews             Review[]
+  workSamples         WorkSample[]
+  categories          ArtisanCategory[]
+  bankAccount         ArtisanBankAccount?
+  kyc                 ArtisanKyc?
+  withdrawals         Withdrawal[]
+  walletLedgerEntries ArtisanWalletLedger[]
 
   @@map("artisan_profiles")
 }
@@ -215,19 +255,39 @@ model Booking {
   completionNote     String?
   statusReason       String?
   // Set by the artisan when they submit a quote; null until then
-  totalAmount        Float?
-  status             BookingStatus @default(PENDING)
-  createdAt          DateTime      @default(now())
-  updatedAt          DateTime      @updatedAt
+  totalAmount               Float?
+  laborAmount               Decimal               @default(0) @db.Decimal(12, 2)
+  materialsAmount           Decimal               @default(0) @db.Decimal(12, 2)
+  depositAmount             Decimal               @default(0) @db.Decimal(12, 2)
+  balanceAmount             Decimal               @default(0) @db.Decimal(12, 2)
+  depositPercent            Int                   @default(0)
+  materialsDescription      String?
+  allowCustomerMaterials    Boolean               @default(true)
+  customerProvidesMaterials Boolean               @default(false)
+  depositStatus               DepositStatus         @default(NONE)
+  depositReleasedAt           DateTime?
+  materialProofDeadline       DateTime?
+  materialProofReminderSentAt DateTime?
+  materialProofUrls           String[]              @default([])
+  materialProofNote           String?
+  escrowProtected             Boolean               @default(true)
+  protectionClaimStatus       ProtectionClaimStatus @default(NONE)
+  protectionClaimReason       String?
+  status                    BookingStatus         @default(PENDING)
+  createdAt                 DateTime              @default(now())
+  updatedAt                 DateTime              @updatedAt
 
   customer       User            @relation("CustomerBookings", fields: [customerId], references: [id])
   artisanProfile ArtisanProfile  @relation("ArtisanBookings", fields: [artisanProfileId], references: [id])
   category       ServiceCategory @relation(fields: [categoryId], references: [id])
 
-  payment       Payment?
-  review        Review?
-  messages      Message[]
-  notifications Notification[]
+  payment                 Payment?
+  review                  Review?
+  messages                Message[]
+  notifications           Notification[]
+  disputeNotes            BookingDisputeNote[]
+  walletLedgerEntries     ArtisanWalletLedger[]
+  protectionReserveEntries ProtectionReserveLedger[]
 
   @@map("bookings")
 }
@@ -239,10 +299,10 @@ model Payment {
   bookingId          String        @unique
   amount             Float
   currency           String        @default("NGN")
-  // Which payment gateway processed this: "PAYSTACK" | "STRIPE"
-  gateway            String        @default("PAYSTACK")
+  // Payment gateway: "FLUTTERWAVE"
+  gateway            String        @default("FLUTTERWAVE")
   status             PaymentStatus @default(PENDING)
-  // Paystack fields (paystackReference also used for Stripe PaymentIntent ID)
+  // Flutterwave transaction reference (tx_ref)
   paystackReference  String?       @unique
   paystackAccessCode String?
   // Customer-facing checkout details
@@ -282,19 +342,21 @@ model PaymentMethod {
 }
 
 // ─── Artisan Bank Account ─────────────────────────────────────────────────────
-// Artisans register their payout bank account here.
-// The paystackRecipientCode is created once via the Paystack Transfer Recipient
-// API and is used for every subsequent disbursement.
+// Artisans register their single payout bank account here (one per artisan).
+// The recipient key ("bankCode::accountNumber") is used for Flutterwave disbursements.
 
 model ArtisanBankAccount {
   id                    String   @id @default(cuid())
   artisanProfileId      String   @unique
   bankName              String
-  bankCode              String?  // Paystack/Flutterwave bank code e.g. "058" for GTBank
+  bankCode              String?  // Flutterwave bank code e.g. "058" for GTBank, "999992" for OPay
   accountNumber         String
-  accountName           String   // Verified account name from gateway API or user-supplied
-  paystackRecipientCode String?  // Created by POST /transferrecipient
+  accountName           String   // Must match artisan's registered firstName & lastName
+  paystackRecipientCode String?  // Flutterwave composite recipient key: "bankCode::accountNumber"
   isVerified            Boolean  @default(false)
+  isBlacklisted         Boolean  @default(false)
+  blacklistedAt         DateTime?
+  blacklistReason       String?
   createdAt             DateTime @default(now())
   updatedAt             DateTime @updatedAt
 
@@ -313,15 +375,18 @@ enum KycStatus {
 }
 
 model ArtisanKyc {
-  id               String    @id @default(cuid())
-  artisanProfileId String    @unique
-  idType           String
-  idPhotoUrl       String
-  selfiePhotoUrl   String
-  status           KycStatus @default(PENDING)
-  rejectionReason  String?
-  createdAt        DateTime  @default(now())
-  updatedAt        DateTime  @updatedAt
+  id                String    @id @default(cuid())
+  artisanProfileId  String    @unique
+  idType            String
+  idPhotoUrl        String
+  selfiePhotoUrl    String
+  status            KycStatus @default(PENDING)
+  rejectionReason   String?
+  isFlaggedForFraud Boolean   @default(false)
+  fraudFlagReason   String?
+  fraudFlaggedAt    DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
 
   artisanProfile ArtisanProfile @relation(fields: [artisanProfileId], references: [id], onDelete: Cascade)
 
@@ -462,4 +527,138 @@ model DeviceToken {
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("device_tokens")
+}
+
+// ─── Audit Logs (Append-Only Security & Compliance Trail) ─────────────────────
+
+enum AuditOutcome {
+  SUCCESS
+  FAILURE
+}
+
+model AuditLog {
+  id         String       @id @default(cuid())
+  actorId    String?
+  actorEmail String?
+  actorRole  Role?
+  action     String
+  entityType String
+  entityId   String?
+  method     String?
+  path       String?
+  statusCode Int?
+  outcome    AuditOutcome @default(SUCCESS)
+  ipAddress  String?
+  userAgent  String?
+  metadata   Json?
+  createdAt  DateTime     @default(now())
+
+  actor User? @relation("AuditLogActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt(sort: Desc)])
+  @@index([actorRole, createdAt(sort: Desc)])
+  @@index([actorId, createdAt(sort: Desc)])
+  @@index([entityType, entityId])
+  @@index([action])
+  @@map("audit_logs")
+}
+
+// ─── Service Locations (Admin-Managed Coverage Areas) ─────────────────────────
+
+model ServiceLocation {
+  id        String   @id @default(cuid())
+  name      String
+  state     String
+  country   String   @default("Nigeria")
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([name, state, country])
+  @@index([isActive, name])
+  @@map("service_locations")
+}
+
+// ─── Platform Settings (Singleton Admin Configuration) ────────────────────────
+
+model PlatformSetting {
+  id                  String   @id @default("default")
+  commissionPercent   Float    @default(5)
+  minWithdrawalAmount Float    @default(1000)
+  autoReleaseHours    Int      @default(48)
+  maintenanceMode     Boolean  @default(false)
+  updatedById         String?
+  updatedAt           DateTime @updatedAt
+
+  @@map("platform_settings")
+}
+
+// ─── Internal Dispute Investigation Notes (Admin-Only) ───────────────────────
+
+model BookingDisputeNote {
+  id        String   @id @default(cuid())
+  bookingId String
+  authorId  String?
+  note      String
+  createdAt DateTime @default(now())
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  author  User?   @relation("DisputeNoteAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@index([bookingId, createdAt])
+  @@map("booking_dispute_notes")
+}
+
+// ─── Artisan Wallet Ledger (Atomic Escrow Credits & Clawbacks) ────────────────
+
+model ArtisanWalletLedger {
+  id               String                @id @default(cuid())
+  artisanProfileId String
+  bookingId        String?
+  type             WalletLedgerEntryType
+  amount           Decimal               @db.Decimal(12, 2)
+  idempotencyKey   String                @unique
+  note             String?
+  createdAt        DateTime              @default(now())
+
+  artisanProfile ArtisanProfile @relation(fields: [artisanProfileId], references: [id], onDelete: Cascade)
+  booking        Booking?       @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+
+  @@index([artisanProfileId, createdAt(sort: Desc)])
+  @@index([bookingId])
+  @@map("artisan_wallet_ledger")
+}
+
+// ─── FixConnect Deposit Protection Reserve (Insurance Pool Ledger) ────────────
+
+model ProtectionReserveLedger {
+  id             String                     @id @default(cuid())
+  bookingId      String?
+  type           ProtectionReserveEntryType
+  amount         Decimal                    @db.Decimal(12, 2)
+  idempotencyKey String                     @unique
+  note           String?
+  createdAt      DateTime                   @default(now())
+
+  booking Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt(sort: Desc)])
+  @@index([bookingId])
+  @@map("protection_reserve_ledger")
+}
+
+// ─── Permanent Fraud Blacklist (KYC ID / Bank Account / Contact) ─────────────
+
+model FraudBlacklist {
+  id               String   @id @default(cuid())
+  artisanProfileId String?
+  bookingId        String?
+  identifierType   String   // "BANK_ACCOUNT" | "KYC_IDENTITY" | "EMAIL" | "PHONE"
+  identifierValue  String
+  reason           String
+  createdAt        DateTime @default(now())
+
+  @@unique([identifierType, identifierValue])
+  @@index([identifierType, identifierValue])
+  @@map("fraud_blacklist")
 }

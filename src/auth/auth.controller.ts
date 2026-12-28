@@ -5,9 +5,13 @@ import {
   HttpCode,
   HttpStatus,
   Post,
+  Req,
   Request,
+  Res,
+  UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
+import type { Request as ExpressRequest, Response } from 'express';
 import { Throttle } from '@nestjs/throttler';
 import { AuthService } from './auth.service';
 import { SignupDto } from './dto/signup.dto';
@@ -19,6 +23,42 @@ import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { OTP_PURPOSE } from './types/otp-purpose.type';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
+
+const REFRESH_COOKIE_NAME = 'fixconnect_rt';
+const REFRESH_COOKIE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function extractCookieValue(req: ExpressRequest, name: string): string | undefined {
+  const header = req.headers.cookie;
+  if (!header) return undefined;
+  for (const part of header.split(';')) {
+    const [rawKey, ...rawVal] = part.trim().split('=');
+    if (rawKey === name) {
+      return decodeURIComponent(rawVal.join('='));
+    }
+  }
+  return undefined;
+}
+
+function setRefreshCookie(res: Response, token: string): void {
+  const isProd = process.env.NODE_ENV === 'production';
+  res.cookie(REFRESH_COOKIE_NAME, token, {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: isProd ? 'strict' : 'lax',
+    path: '/api/v1/auth',
+    maxAge: REFRESH_COOKIE_MAX_AGE_MS,
+  });
+}
+
+function clearRefreshCookie(res: Response): void {
+  const isProd = process.env.NODE_ENV === 'production';
+  res.clearCookie(REFRESH_COOKIE_NAME, {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: isProd ? 'strict' : 'lax',
+    path: '/api/v1/auth',
+  });
+}
 
 @Controller('auth')
 export class AuthController {
@@ -32,19 +72,47 @@ export class AuthController {
 
   @Throttle({ short: { limit: 3, ttl: 1000 }, medium: { limit: 10, ttl: 60000 } })
   @Post('login')
-  login(@Body() dto: LoginDto) {
-    return this.authService.login(dto);
+  async login(
+    @Body() dto: LoginDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.authService.login(dto);
+    if (result.refreshToken) {
+      setRefreshCookie(res, result.refreshToken);
+    }
+    return result;
   }
 
   @Throttle({ short: { limit: 3, ttl: 1000 }, medium: { limit: 20, ttl: 60000 } })
   @Post('refresh')
-  refresh(@Body() dto: RefreshTokenDto) {
-    return this.authService.refresh(dto.refreshToken);
+  async refresh(
+    @Body() dto: RefreshTokenDto,
+    @Req() req: ExpressRequest,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const token =
+      dto?.refreshToken || extractCookieValue(req, REFRESH_COOKIE_NAME);
+    if (!token) {
+      throw new UnauthorizedException('Refresh token is required');
+    }
+    const tokens = await this.authService.refresh(token);
+    setRefreshCookie(res, tokens.refreshToken);
+    return tokens;
   }
 
   @Post('logout')
-  logout(@Body() dto: RefreshTokenDto) {
-    return this.authService.logout(dto.refreshToken);
+  async logout(
+    @Body() dto: RefreshTokenDto,
+    @Req() req: ExpressRequest,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const token =
+      dto?.refreshToken || extractCookieValue(req, REFRESH_COOKIE_NAME);
+    clearRefreshCookie(res);
+    if (!token) {
+      return { message: 'Logged out successfully' };
+    }
+    return this.authService.logout(token);
   }
 
   @UseGuards(JwtAuthGuard)

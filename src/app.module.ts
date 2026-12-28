@@ -1,9 +1,11 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
-import { APP_GUARD } from '@nestjs/core';
+import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
+import { AuditLogInterceptor } from './audit-logs/audit-log.interceptor';
+import { AuditLogsModule } from './audit-logs/audit-logs.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { UsersModule } from './users/users.module';
 import { AuthModule } from './auth/auth.module';
@@ -16,6 +18,7 @@ import { SavedAddressesModule } from './saved-addresses/saved-addresses.module';
 import { PaymentsModule } from './payments/payments.module';
 import { BankAccountsModule } from './bank-accounts/bank-accounts.module';
 import { ConversationsModule } from './conversations/conversations.module';
+import { LocationsModule } from './locations/locations.module';
 import { AdminModule } from './admin/admin.module';
 
 @Module({
@@ -39,6 +42,7 @@ import { AdminModule } from './admin/admin.module';
       },
     ]),
     PrismaModule,
+    AuditLogsModule,
     UsersModule,
     AuthModule,
     ServiceCategoriesModule,
@@ -50,6 +54,7 @@ import { AdminModule } from './admin/admin.module';
     PaymentsModule,
     BankAccountsModule,
     ConversationsModule,
+    LocationsModule,
     AdminModule,
   ],
   controllers: [AppController],
@@ -58,6 +63,10 @@ import { AdminModule } from './admin/admin.module';
     {
       provide: APP_GUARD,
       useClass: ThrottlerGuard,
+    },
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: AuditLogInterceptor,
     },
   ],
 })

@@ -1,18 +1,12 @@
 // ─── Bank Accounts Service ────────────────────────────────────────────────────
-// Manages payout bank accounts for artisans.
-//
-// Flow when an artisan registers a bank account:
-//   1. Verify the account number is real (Paystack /bank/resolve)
-//   2. Create a Transfer Recipient in Paystack (saves the recipient code)
-//   3. Store everything in ArtisanBankAccount
-//
-// The recipient code is then used every time we disburse a payout via
-// PaymentsService.releaseToArtisan().
+// Manages the single payout bank account for an artisan (Flutterwave).
 //
 // Each artisan is limited to ONE bank account (enforced by the @unique
-// constraint on artisanProfileId in the schema).
+// constraint on artisanProfileId in the schema), and the account holder name
+// must match the artisan's registered first name and last name.
 
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Inject,
@@ -21,8 +15,9 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Role } from '@prisma/client';
+import { doesBankAccountMatchIdentity } from '../common/utils/escrow.util';
 import { PrismaService } from '../prisma/prisma.service';
-import { PAYSTACK_GATEWAY } from '../payments/gateways/payment-gateway.interface';
+import { FLUTTERWAVE_GATEWAY } from '../payments/gateways/payment-gateway.interface';
 import type { PaymentGatewayInterface } from '../payments/gateways/payment-gateway.interface';
 import { CreateBankAccountDto } from './dto/create-bank-account.dto';
 
@@ -32,20 +27,20 @@ export class BankAccountsService {
 
   constructor(
     private readonly prisma: PrismaService,
-    @Inject(PAYSTACK_GATEWAY)
-    private readonly paystackGateway: PaymentGatewayInterface,
+    @Inject(FLUTTERWAVE_GATEWAY)
+    private readonly flutterwaveGateway: PaymentGatewayInterface,
   ) {}
 
   /**
-   * Register a bank account for the currently authenticated artisan.
-   * Verifies the account with Paystack and creates a transfer recipient.
+   * Register the artisan's single payout bank account via Flutterwave.
+   * Verifies the account holder name matches the artisan's registered first & last name.
    * Throws ConflictException if the artisan already has an account registered.
    */
   async create(userId: string, dto: CreateBankAccountDto) {
     // ── 1. Confirm user is an ARTISAN ────────────────────────────────────────
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
-      select: { role: true },
+      select: { role: true, firstName: true, lastName: true },
     });
 
     if (!user || user.role !== Role.ARTISAN) {
@@ -71,22 +66,52 @@ export class BankAccountsService {
 
     if (existing) {
       throw new ConflictException(
-        'You already have a bank account registered. Delete it first to add a new one.',
+        'Payout account details are locked once saved. Please contact FixConnect support to change your bank account.',
       );
     }
 
-    // ── 4. Verify the account number via Paystack ────────────────────────────
+    // ── 3b. Block permanently blacklisted bank accounts (Layer 4) ────────────
+    if (this.prisma.fraudBlacklist) {
+      const bankKeys = [
+        dto.accountNumber.trim(),
+        `${dto.bankCode.trim()}:${dto.accountNumber.trim()}`,
+      ];
+      const blacklisted = await this.prisma.fraudBlacklist.findFirst({
+        where: {
+          identifierType: 'BANK_ACCOUNT',
+          identifierValue: { in: bankKeys },
+        },
+        select: { id: true },
+      });
+      if (blacklisted) {
+        throw new ForbiddenException(
+          'This bank account has been permanently blacklisted and cannot be registered.',
+        );
+      }
+    }
+
+    // ── 4. Verify the account number via Flutterwave ─────────────────────────
     this.logger.log(
       `Verifying bank account ${dto.accountNumber} for bank ${dto.bankCode}`,
     );
-    const { accountName } = await this.paystackGateway.verifyBankAccount({
+    const { accountName } = await this.flutterwaveGateway.verifyBankAccount({
       accountNumber: dto.accountNumber,
       bankCode: dto.bankCode,
     });
 
-    // ── 5. Create a Paystack Transfer Recipient (saved for reuse) ────────────
-    this.logger.log(`Creating transfer recipient for '${accountName}'`);
-    const { recipientCode } = await this.paystackGateway.createRecipient({
+    if (
+      user.firstName &&
+      user.lastName &&
+      !doesBankAccountMatchIdentity(accountName, user.firstName, user.lastName)
+    ) {
+      throw new BadRequestException(
+        'Account name must match registered name.',
+      );
+    }
+
+    // ── 5. Create a Flutterwave recipient key ("bankCode::accountNumber") ────
+    this.logger.log(`Creating Flutterwave recipient for '${accountName}'`);
+    const { recipientCode } = await this.flutterwaveGateway.createRecipient({
       name: accountName,
       accountNumber: dto.accountNumber,
       bankCode: dto.bankCode,
@@ -138,11 +163,10 @@ export class BankAccountsService {
   }
 
   /**
-   * Delete the artisan's bank account.
-   * The artisan can only delete their own account.
+   * Self-deletion of a saved payout account is disabled so artisans cannot
+   * freely swap payout details without support verification.
    */
-  async remove(userId: string, id: string) {
-    // Load the account and verify ownership
+  async remove(userId: string, id: string): Promise<never> {
     const bankAccount = await this.prisma.artisanBankAccount.findUnique({
       where: { id },
       include: { artisanProfile: { select: { userId: true } } },
@@ -156,9 +180,9 @@ export class BankAccountsService {
       throw new ForbiddenException('You do not own this bank account');
     }
 
-    await this.prisma.artisanBankAccount.delete({ where: { id } });
-
-    this.logger.log(`Bank account ${id} deleted by artisan ${userId}`);
+    throw new ForbiddenException(
+      'Payout account details cannot be removed or changed directly. Please contact FixConnect support to update your bank account.',
+    );
   }
 
   /**
@@ -166,6 +190,9 @@ export class BankAccountsService {
    * Useful for the Flutter app to show the account name before the user submits.
    */
   async verifyAccountNumber(accountNumber: string, bankCode: string) {
-    return this.paystackGateway.verifyBankAccount({ accountNumber, bankCode });
+    return this.flutterwaveGateway.verifyBankAccount({
+      accountNumber,
+      bankCode,
+    });
   }
 }

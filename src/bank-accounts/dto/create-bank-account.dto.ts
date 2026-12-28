@@ -9,8 +9,8 @@ export class CreateBankAccountDto {
   bankName: string;
 
   /**
-   * Paystack bank code — a 3-digit string.
-   * Full list: GET https://api.paystack.co/bank
+   * Flutterwave bank code — e.g. "058" for GTBank, "999992" for OPay.
+   * Full list: GET https://api.flutterwave.com/v3/banks/NG
    * Examples: "058" (GTBank), "011" (FirstBank), "033" (UBA), "044" (Access)
    */
   @IsString()

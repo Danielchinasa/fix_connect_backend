@@ -11,7 +11,7 @@ import { PaymentsController } from './payments.controller';
   imports: [
     ConfigModule, // needed for ConfigService (commission %)
     EmailModule, // needed for EmailService (payment confirmation emails)
-    GatewaysModule, // provides PAYSTACK_GATEWAY and FLUTTERWAVE_GATEWAY tokens
+    GatewaysModule, // provides FLUTTERWAVE_GATEWAY token
   ],
   controllers: [PaymentsController],
   providers: [PaymentsService],

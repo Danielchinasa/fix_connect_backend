@@ -5,6 +5,7 @@ import {
   Get,
   Patch,
   Post,
+  Query,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -18,6 +19,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import type { JwtPayload } from '../auth/types/jwt-payload.type';
+import { GetUsersQueryDto } from './dto/get-users-query.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { UsersService } from './users.service';
 
@@ -77,12 +79,12 @@ const avatarUploadConfig = {
 export class UsersController {
   constructor(private readonly usersService: UsersService) {}
 
-  // ─── Admin: list all users ──────────────────────────────────────────────────
+  // ─── Admin: list all users (paginated) ──────────────────────────────────────
   @Get()
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.ADMIN)
-  getAllUsers() {
-    return this.usersService.getUsers();
+  getAllUsers(@Query() query: GetUsersQueryDto) {
+    return this.usersService.getUsers(query);
   }
 
   // ─── Self: update profile ───────────────────────────────────────────────────

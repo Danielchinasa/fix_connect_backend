@@ -2,7 +2,7 @@ import { IsIn, IsOptional, IsString } from 'class-validator';
 
 export class InitiatePaymentDto {
   /**
-   * Currency code. Only NGN is supported (via Paystack or Flutterwave).
+   * Currency code. Only NGN is supported (via Flutterwave).
    */
   @IsString()
   @IsIn(['NGN'], {
@@ -11,20 +11,17 @@ export class InitiatePaymentDto {
   currency: string;
 
   /**
-   * Which NGN gateway to use. Defaults to PAYSTACK.
-   * Pass FLUTTERWAVE to use Flutterwave Standard checkout instead.
+   * Payment gateway. Always FLUTTERWAVE.
    */
   @IsOptional()
   @IsString()
-  @IsIn(['PAYSTACK', 'FLUTTERWAVE'], {
-    message: 'gateway must be PAYSTACK or FLUTTERWAVE',
+  @IsIn(['FLUTTERWAVE'], {
+    message: 'gateway must be FLUTTERWAVE',
   })
-  gateway?: 'PAYSTACK' | 'FLUTTERWAVE';
+  gateway?: 'FLUTTERWAVE';
 
   /**
-   * Deep-link / HTTPS URL the gateway redirects to after the customer pays.
-   * Flutter apps typically pass a custom scheme: e.g. fixconnect://payment/callback
-   * If omitted, the callback URL configured in the gateway dashboard is used.
+   * Deep-link / HTTPS URL Flutterwave redirects to after the customer pays.
    */
   @IsOptional()
   @IsString()

@@ -4,7 +4,11 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
-import { KycStatus } from '@prisma/client';
+import {
+  BookingStatus,
+  KycStatus,
+  ProtectionClaimStatus,
+} from '@prisma/client';
 import { ArtisansService } from './artisans.service';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -34,9 +38,31 @@ describe('ArtisansService', () => {
   let prisma: {
     artisanProfile: {
       findMany: jest.Mock;
+      count: jest.Mock;
       findUnique: jest.Mock;
       create: jest.Mock;
       update: jest.Mock;
+    };
+    booking: {
+      findMany: jest.Mock;
+      aggregate: jest.Mock;
+      count: jest.Mock;
+    };
+    artisanWalletLedger: {
+      aggregate: jest.Mock;
+    };
+    payment: {
+      aggregate: jest.Mock;
+    };
+    withdrawal: {
+      aggregate: jest.Mock;
+    };
+    artisanBankAccount: {
+      findUnique: jest.Mock;
+      create: jest.Mock;
+    };
+    fraudBlacklist: {
+      findFirst: jest.Mock;
     };
     serviceCategory: { findMany: jest.Mock };
     artisanCategory: { deleteMany: jest.Mock; createMany: jest.Mock };
@@ -53,9 +79,31 @@ describe('ArtisansService', () => {
     prisma = {
       artisanProfile: {
         findMany: jest.fn(),
+        count: jest.fn(),
         findUnique: jest.fn(),
         create: jest.fn(),
         update: jest.fn(),
+      },
+      booking: {
+        findMany: jest.fn().mockResolvedValue([]),
+        aggregate: jest.fn().mockResolvedValue({ _sum: { depositAmount: 0 } }),
+        count: jest.fn().mockResolvedValue(0),
+      },
+      artisanWalletLedger: {
+        aggregate: jest.fn().mockResolvedValue({ _sum: { amount: 0 } }),
+      },
+      payment: {
+        aggregate: jest.fn().mockResolvedValue({ _sum: { amount: 0 } }),
+      },
+      withdrawal: {
+        aggregate: jest.fn().mockResolvedValue({ _sum: { amount: 0 } }),
+      },
+      artisanBankAccount: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn(),
+      },
+      fraudBlacklist: {
+        findFirst: jest.fn().mockResolvedValue(null),
       },
       serviceCategory: { findMany: jest.fn() },
       artisanCategory: { deleteMany: jest.fn(), createMany: jest.fn() },
@@ -74,10 +122,24 @@ describe('ArtisansService', () => {
 
   // ─── findAll ────────────────────────────────────────────────────────────────
   describe('findAll', () => {
-    it('returns profiles ordered by rating and filters to verified artisans', () => {
+    it('returns paginated profiles ordered by featured/rating and filters to verified artisans', async () => {
       const profiles = [makeProfile({ isVerified: true, kyc: { status: KycStatus.VERIFIED } })];
-      prisma.artisanProfile.findMany.mockReturnValueOnce(profiles);
-      expect(service.findAll()).toBe(profiles);
+      prisma.artisanProfile.findMany.mockResolvedValueOnce(profiles);
+      prisma.artisanProfile.count.mockResolvedValueOnce(1);
+
+      const result = await service.findAll();
+
+      expect(result).toEqual({
+        data: profiles,
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 20,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
       expect(prisma.artisanProfile.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
           where: expect.objectContaining({
@@ -85,18 +147,33 @@ describe('ArtisansService', () => {
             kyc: { status: KycStatus.VERIFIED },
             user: { isActive: true, isVerified: true },
           }),
+          skip: 0,
+          take: 20,
         }),
       );
     });
 
-    it('passes categoryId filter when provided', () => {
-      prisma.artisanProfile.findMany.mockReturnValueOnce([]);
-      service.findAll('cat-1');
+    it('passes categoryId and pagination options when provided', async () => {
+      prisma.artisanProfile.findMany.mockResolvedValueOnce([]);
+      prisma.artisanProfile.count.mockResolvedValueOnce(45);
+
+      const result = await service.findAll({ categoryId: 'cat-1', page: 2, limit: 15 });
+
+      expect(result.meta).toEqual({
+        total: 45,
+        page: 2,
+        limit: 15,
+        totalPages: 3,
+        hasNextPage: true,
+        hasPreviousPage: true,
+      });
       expect(prisma.artisanProfile.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
           where: expect.objectContaining({
             categories: { some: { categoryId: 'cat-1' } },
           }),
+          skip: 15,
+          take: 15,
         }),
       );
     });
@@ -317,6 +394,159 @@ describe('ArtisansService', () => {
       await expect(
         service.removeWorkSample('user-1', 'ws-1'),
       ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+
+  // ─── getEarnings & requestWithdrawal (instant deposit escrow) ───────────────
+  describe('getEarnings', () => {
+    it('computes availableBalance, totalEarned, pendingEscrow (IN_PROGRESS + PENDING_CONFIRMATION balanceAmount), and releasedDeposits accurately', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(makeProfile());
+      // Booking 1: IN_PROGRESS with 15k released deposit + 35k balance -> 35k pendingEscrow
+      // Booking 2: PENDING_CONFIRMATION with 20k released deposit + 50k balance -> 50k pendingEscrow
+      prisma.booking.findMany.mockResolvedValueOnce([
+        {
+          totalAmount: 50000,
+          depositAmount: 15000,
+          balanceAmount: 35000,
+          status: BookingStatus.IN_PROGRESS,
+        },
+        {
+          totalAmount: 70000,
+          depositAmount: 20000,
+          balanceAmount: 50000,
+          status: BookingStatus.PENDING_CONFIRMATION,
+        },
+      ]);
+      // Wallet ledger: +35k deposit releases, +47.5k completion release, 0 clawback, 0 adj
+      prisma.artisanWalletLedger.aggregate
+        .mockResolvedValueOnce({ _sum: { amount: 35000 } }) // DEPOSIT_RELEASE
+        .mockResolvedValueOnce({ _sum: { amount: 47500 } }) // COMPLETION_RELEASE
+        .mockResolvedValueOnce({ _sum: { amount: 0 } }) // PROTECTION_CLAWBACK
+        .mockResolvedValueOnce({ _sum: { amount: 0 } }); // ADMIN_ADJUSTMENT
+      prisma.payment.aggregate.mockResolvedValueOnce({ _sum: { amount: 0 } }); // legacy
+      prisma.booking.aggregate.mockResolvedValueOnce({
+        _sum: { depositAmount: 5000 }, // frozen under review
+      });
+      prisma.withdrawal.aggregate.mockResolvedValueOnce({
+        _sum: { amount: 10000 }, // withdrawn
+      });
+
+      const earnings = await service.getEarnings('user-1');
+
+      expect(earnings).toEqual({
+        pendingEscrow: 85000, // 35,000 + 50,000
+        releasedDeposits: 35000,
+        totalEarned: 82500, // 35,000 + 47,500
+        availableBalance: 67500, // 82,500 - 10,000 withdrawn - 5,000 frozen hold
+      });
+    });
+  });
+
+  describe('requestWithdrawal hold enforcement', () => {
+    it('blocks withdrawals with 403 Forbidden when withdrawalsHeld is true', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(
+        makeProfile({
+          withdrawalsHeld: true,
+          withdrawalsHoldReason: 'Pending deposit protection claim',
+        }),
+      );
+
+      await expect(
+        service.requestWithdrawal('user-1', { amount: 5000 }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('blocks withdrawals with 403 Forbidden when an UNDER_REVIEW protection claim exists', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(
+        makeProfile({ withdrawalsHeld: false }),
+      );
+      prisma.booking.count.mockResolvedValueOnce(1);
+
+      await expect(
+        service.requestWithdrawal('user-1', { amount: 5000 }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prisma.booking.count).toHaveBeenCalledWith({
+        where: {
+          artisanProfileId: 'profile-1',
+          protectionClaimStatus: ProtectionClaimStatus.UNDER_REVIEW,
+        },
+      });
+    });
+  });
+
+  // ─── upsertPayoutAccount (single locked account + registered name match) ────
+  describe('upsertPayoutAccount', () => {
+    it('saves payout account on first setup when accountName matches registered first & last name', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(
+        makeProfile({
+          user: { firstName: 'Test', lastName: 'Bot', avatarUrl: null },
+        }),
+      );
+      prisma.artisanBankAccount.findUnique.mockResolvedValueOnce(null);
+      prisma.artisanBankAccount.create.mockImplementationOnce(({ data }) =>
+        Promise.resolve({ id: 'ba-1', ...data }),
+      );
+
+      const res = await service.upsertPayoutAccount('user-1', {
+        bankName: 'OPay',
+        bankCode: '999992',
+        accountNumber: '1234768578',
+        accountName: 'Test Bot',
+      });
+
+      expect(res.bankName).toBe('OPay');
+      expect(res.accountName).toBe('Test Bot');
+      expect(res.isVerified).toBe(true);
+      expect(res.isLocked).toBe(true);
+      expect(prisma.artisanBankAccount.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            artisanProfileId: 'profile-1',
+            paystackRecipientCode: '999992::1234768578',
+            isVerified: true,
+          }),
+        }),
+      );
+    });
+
+    it('blocks artisan from changing an already saved payout account themselves (403)', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(
+        makeProfile({
+          user: { firstName: 'Test', lastName: 'Bot', avatarUrl: null },
+        }),
+      );
+      prisma.artisanBankAccount.findUnique.mockResolvedValueOnce({
+        id: 'existing-ba-1',
+      });
+
+      await expect(
+        service.upsertPayoutAccount('user-1', {
+          bankName: 'GTBank',
+          bankCode: '058',
+          accountNumber: '0123456789',
+          accountName: 'Test Bot',
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prisma.artisanBankAccount.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects payout account with 400 when accountName does not match registered name', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(
+        makeProfile({
+          user: { firstName: 'John', lastName: 'Doe', avatarUrl: null },
+        }),
+      );
+      prisma.artisanBankAccount.findUnique.mockResolvedValueOnce(null);
+
+      await expect(
+        service.upsertPayoutAccount('user-1', {
+          bankName: 'OPay',
+          bankCode: '999992',
+          accountNumber: '1234768578',
+          accountName: 'Someone Else',
+        }),
+      ).rejects.toThrow('Account name must match registered name.');
+      expect(prisma.artisanBankAccount.create).not.toHaveBeenCalled();
     });
   });
 });

@@ -39,9 +39,22 @@ describe('UsersController', () => {
     expect(roles).toEqual([Role.ADMIN]);
   });
 
-  it('getAllUsers delegates to service', async () => {
-    usersService.getUsers.mockResolvedValueOnce([{ id: 'u_1' }]);
-    await expect(controller.getAllUsers()).resolves.toEqual([{ id: 'u_1' }]);
+  it('getAllUsers delegates query to service', async () => {
+    const paginated = {
+      data: [{ id: 'u_1' }],
+      meta: {
+        total: 1,
+        page: 1,
+        limit: 20,
+        totalPages: 1,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      },
+    };
+    const query = { page: 1, limit: 20 };
+    usersService.getUsers.mockResolvedValueOnce(paginated);
+    await expect(controller.getAllUsers(query)).resolves.toEqual(paginated);
+    expect(usersService.getUsers).toHaveBeenCalledWith(query);
   });
 
   it('updateMe passes userId and dto to service', async () => {

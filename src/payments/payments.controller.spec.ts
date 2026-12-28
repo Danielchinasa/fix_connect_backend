@@ -10,8 +10,8 @@ describe('PaymentsController', () => {
   let service: {
     initiate: jest.Mock;
     getStatus: jest.Mock;
-    handlePaystackWebhook: jest.Mock;
     handleFlutterwaveWebhook: jest.Mock;
+    resolveAccount: jest.Mock;
   };
 
   const mockPayment = {
@@ -19,8 +19,8 @@ describe('PaymentsController', () => {
     bookingId: 'booking-1',
     amount: 5000,
     currency: 'NGN',
-    gateway: 'PAYSTACK',
-    paymentUrl: 'https://checkout.paystack.com/stub',
+    gateway: 'FLUTTERWAVE',
+    paymentUrl: 'https://checkout.flutterwave.com/stub',
     status: 'PENDING',
   };
 
@@ -28,15 +28,14 @@ describe('PaymentsController', () => {
     service = {
       initiate: jest.fn().mockResolvedValue(mockPayment),
       getStatus: jest.fn().mockResolvedValue(mockPayment),
-      handlePaystackWebhook: jest.fn().mockResolvedValue(undefined),
       handleFlutterwaveWebhook: jest.fn().mockResolvedValue(undefined),
+      resolveAccount: jest.fn().mockResolvedValue({ accountName: 'JOHN DOE' }),
     };
 
     const module: TestingModule = await Test.createTestingModule({
       controllers: [PaymentsController],
       providers: [{ provide: PaymentsService, useValue: service }],
     })
-      // Override JWT guard so controller tests don't need real tokens
       .overrideGuard(JwtAuthGuard)
       .useValue({ canActivate: () => true })
       .compile();
@@ -65,15 +64,18 @@ describe('PaymentsController', () => {
     });
   });
 
-  describe('handlePaystackWebhook', () => {
-    it('calls service and returns { received: true }', async () => {
+  describe('handleWebhook', () => {
+    it('routes Flutterwave webhooks via verif-hash header', async () => {
       const mockReq: any = {
-        rawBody: Buffer.from('{"event":"charge.success"}'),
+        rawBody: Buffer.from('{"event":"charge.completed"}'),
         body: {},
-        headers: { 'x-paystack-signature': 'sig-abc' },
+        headers: { 'verif-hash': 'flw-secret' },
       };
-      const result = await controller.handlePaystackWebhook(mockReq);
-      expect(service.handlePaystackWebhook).toHaveBeenCalled();
+      const result = await controller.handleWebhook(mockReq);
+      expect(service.handleFlutterwaveWebhook).toHaveBeenCalledWith(
+        '{"event":"charge.completed"}',
+        'flw-secret',
+      );
       expect(result).toEqual({ received: true });
     });
   });

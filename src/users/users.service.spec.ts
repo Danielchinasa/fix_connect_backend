@@ -15,7 +15,7 @@ const makeUser = (overrides = {}) => ({
 describe('UsersService', () => {
   let service: UsersService;
   let prisma: {
-    user: { findMany: jest.Mock; update: jest.Mock };
+    user: { findMany: jest.Mock; count: jest.Mock; update: jest.Mock };
     booking: { count: jest.Mock };
     review: { count: jest.Mock };
     artisanProfile: { findUnique: jest.Mock };
@@ -23,7 +23,7 @@ describe('UsersService', () => {
 
   beforeEach(() => {
     prisma = {
-      user: { findMany: jest.fn(), update: jest.fn() },
+      user: { findMany: jest.fn(), count: jest.fn(), update: jest.fn() },
       booking: { count: jest.fn() },
       review: { count: jest.fn() },
       artisanProfile: { findUnique: jest.fn() },
@@ -37,10 +37,31 @@ describe('UsersService', () => {
 
   // ─── getUsers ───────────────────────────────────────────────────────────────
   describe('getUsers', () => {
-    it('returns user list ordered by createdAt', async () => {
+    it('returns paginated user list with meta', async () => {
       const users = [makeUser()];
       prisma.user.findMany.mockResolvedValueOnce(users);
-      expect(await service.getUsers()).toBe(users);
+      prisma.user.count.mockResolvedValueOnce(25);
+
+      const result = await service.getUsers({ page: 2, limit: 10, role: Role.CUSTOMER });
+
+      expect(result).toEqual({
+        data: users,
+        meta: {
+          total: 25,
+          page: 2,
+          limit: 10,
+          totalPages: 3,
+          hasNextPage: true,
+          hasPreviousPage: true,
+        },
+      });
+      expect(prisma.user.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { role: Role.CUSTOMER },
+          skip: 10,
+          take: 10,
+        }),
+      );
     });
   });
 

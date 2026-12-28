@@ -1,6 +1,7 @@
 // ─── Bank Accounts Service Spec ───────────────────────────────────────────────
 
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   NotFoundException,
@@ -16,7 +17,7 @@ const makeBankAccount = (overrides = {}) => ({
   bankCode: '058',
   accountNumber: '0123456789',
   accountName: 'JOHN DOE',
-  paystackRecipientCode: 'RCP_stub',
+  paystackRecipientCode: '058::0123456789',
   isVerified: true,
   createdAt: new Date(),
   ...overrides,
@@ -25,7 +26,7 @@ const makeBankAccount = (overrides = {}) => ({
 describe('BankAccountsService', () => {
   let service: BankAccountsService;
   let prisma: any;
-  let paystackGateway: any;
+  let flutterwaveGateway: any;
 
   beforeEach(() => {
     prisma = {
@@ -36,20 +37,23 @@ describe('BankAccountsService', () => {
         create: jest.fn(),
         delete: jest.fn(),
       },
+      fraudBlacklist: {
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
     };
 
-    paystackGateway = {
+    flutterwaveGateway = {
       verifyBankAccount: jest
         .fn()
         .mockResolvedValue({ accountName: 'JOHN DOE' }),
       createRecipient: jest
         .fn()
-        .mockResolvedValue({ recipientCode: 'RCP_stub' }),
+        .mockResolvedValue({ recipientCode: '058::0123456789' }),
     };
 
     service = new BankAccountsService(
       prisma as unknown as PrismaService,
-      paystackGateway,
+      flutterwaveGateway,
     );
   });
 
@@ -61,21 +65,40 @@ describe('BankAccountsService', () => {
       accountNumber: '0123456789',
     };
 
-    it('registers a bank account for an artisan', async () => {
-      prisma.user.findUnique.mockResolvedValue({ role: Role.ARTISAN });
+    it('registers a single bank account via Flutterwave when account name matches registered name', async () => {
+      prisma.user.findUnique.mockResolvedValue({
+        role: Role.ARTISAN,
+        firstName: 'John',
+        lastName: 'Doe',
+      });
       prisma.artisanProfile.findUnique.mockResolvedValue({ id: 'profile-1' });
       prisma.artisanBankAccount.findUnique.mockResolvedValue(null);
       prisma.artisanBankAccount.create.mockResolvedValue(makeBankAccount());
 
       const result = await service.create('user-artisan', dto);
 
-      expect(paystackGateway.verifyBankAccount).toHaveBeenCalledWith({
+      expect(flutterwaveGateway.verifyBankAccount).toHaveBeenCalledWith({
         accountNumber: '0123456789',
         bankCode: '058',
       });
-      expect(paystackGateway.createRecipient).toHaveBeenCalled();
+      expect(flutterwaveGateway.createRecipient).toHaveBeenCalled();
       expect(prisma.artisanBankAccount.create).toHaveBeenCalled();
       expect(result.accountName).toBe('JOHN DOE');
+    });
+
+    it('rejects when resolved account name does not match registered first & last name', async () => {
+      prisma.user.findUnique.mockResolvedValue({
+        role: Role.ARTISAN,
+        firstName: 'Musa',
+        lastName: 'Ibrahim',
+      });
+      prisma.artisanProfile.findUnique.mockResolvedValue({ id: 'profile-1' });
+      prisma.artisanBankAccount.findUnique.mockResolvedValue(null);
+
+      await expect(service.create('user-artisan', dto)).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      expect(prisma.artisanBankAccount.create).not.toHaveBeenCalled();
     });
 
     it('throws ForbiddenException for non-artisan users', async () => {
@@ -93,7 +116,7 @@ describe('BankAccountsService', () => {
       );
     });
 
-    it('throws ConflictException when account already exists', async () => {
+    it('throws ConflictException when account already exists (one per artisan)', async () => {
       prisma.user.findUnique.mockResolvedValue({ role: Role.ARTISAN });
       prisma.artisanProfile.findUnique.mockResolvedValue({ id: 'profile-1' });
       prisma.artisanBankAccount.findUnique.mockResolvedValue(makeBankAccount());
@@ -131,19 +154,16 @@ describe('BankAccountsService', () => {
 
   // ─── remove ──────────────────────────────────────────────────────────────────
   describe('remove', () => {
-    it('deletes the bank account for the owner', async () => {
+    it('blocks artisan from self-deleting their locked payout bank account (403)', async () => {
       prisma.artisanBankAccount.findUnique.mockResolvedValue({
         ...makeBankAccount(),
         artisanProfile: { userId: 'user-artisan' },
       });
-      prisma.artisanBankAccount.delete.mockResolvedValue({});
 
       await expect(
         service.remove('user-artisan', 'ba-1'),
-      ).resolves.not.toThrow();
-      expect(prisma.artisanBankAccount.delete).toHaveBeenCalledWith({
-        where: { id: 'ba-1' },
-      });
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prisma.artisanBankAccount.delete).not.toHaveBeenCalled();
     });
 
     it('throws NotFoundException when account does not exist', async () => {
@@ -166,9 +186,9 @@ describe('BankAccountsService', () => {
 
   // ─── verifyAccountNumber ─────────────────────────────────────────────────────
   describe('verifyAccountNumber', () => {
-    it('delegates to paystackGateway.verifyBankAccount', async () => {
+    it('delegates to flutterwaveGateway.verifyBankAccount', async () => {
       const result = await service.verifyAccountNumber('0123456789', '058');
-      expect(paystackGateway.verifyBankAccount).toHaveBeenCalledWith({
+      expect(flutterwaveGateway.verifyBankAccount).toHaveBeenCalledWith({
         accountNumber: '0123456789',
         bankCode: '058',
       });

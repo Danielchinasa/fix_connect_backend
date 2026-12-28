@@ -5,9 +5,16 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
-import { BookingStatus, PaymentStatus } from '@prisma/client';
+import {
+  BookingStatus,
+  DepositStatus,
+  NotificationType,
+  PaymentStatus,
+  ProtectionReserveEntryType,
+  WalletLedgerEntryType,
+} from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { PAYSTACK_GATEWAY } from './gateways/payment-gateway.interface';
+import { FLUTTERWAVE_GATEWAY } from './gateways/payment-gateway.interface';
 import { PaymentsService } from './payments.service';
 
 // ─── Shared Fixtures ──────────────────────────────────────────────────────────
@@ -17,14 +24,14 @@ const makePayment = (overrides = {}) => ({
   bookingId: 'booking-1',
   amount: 5000,
   currency: 'NGN',
-  gateway: 'PAYSTACK',
+  gateway: 'FLUTTERWAVE',
   status: PaymentStatus.PENDING,
   paystackReference: 'ref-1',
-  paystackAccessCode: 'access-1',
-  paymentUrl: 'https://checkout.paystack.com/stub',
-  ussdCode: '*737*000*5000*abc123#',
-  bankTransferBankName: 'Wema Bank',
-  bankTransferAccount: '0391234567',
+  paystackAccessCode: null,
+  paymentUrl: 'https://checkout.flutterwave.com/stub',
+  ussdCode: null,
+  bankTransferBankName: null,
+  bankTransferAccount: null,
   paidAt: null,
   releasedAt: null,
   refundedAt: null,
@@ -38,6 +45,11 @@ const makeBooking = (overrides = {}) => ({
   customerId: 'user-1',
   artisanProfileId: 'profile-1',
   totalAmount: 5000,
+  laborAmount: 5000,
+  materialsAmount: 0,
+  depositAmount: 0,
+  balanceAmount: 5000,
+  depositStatus: DepositStatus.NONE,
   status: BookingStatus.CONFIRMED,
   customer: { email: 'customer@test.com' },
   artisanProfile: { userId: 'artisan-user-1', bankAccount: null },
@@ -49,19 +61,14 @@ const makeBooking = (overrides = {}) => ({
 describe('PaymentsService', () => {
   let service: PaymentsService;
   let prisma: any;
-  let paystackGateway: any;
   let flutterwaveGateway: any;
   let configService: any;
   let notificationsService: any;
   let emailService: any;
 
   const fakeInitiateResult = {
-    paymentUrl: 'https://checkout.paystack.com/stub',
+    paymentUrl: 'https://checkout.flutterwave.com/stub',
     gatewayReference: 'ref-1',
-    accessCode: 'access-1',
-    ussdCode: '*737*000*5000*abc123#',
-    bankTransferBankName: 'Wema Bank',
-    bankTransferAccount: '0391234567',
   };
 
   beforeEach(() => {
@@ -74,32 +81,22 @@ describe('PaymentsService', () => {
         findUnique: jest.fn(),
         findFirst: jest.fn(),
         upsert: jest.fn(),
-        update: jest.fn(),
+        update: jest.fn().mockResolvedValue({}),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      platformSetting: {
+        findUnique: jest.fn().mockResolvedValue(null),
+      },
+      artisanWalletLedger: {
+        create: jest.fn().mockResolvedValue({}),
+      },
+      protectionReserveLedger: {
+        create: jest.fn().mockResolvedValue({}),
       },
       notification: { create: jest.fn().mockResolvedValue({}) },
-      $transaction: jest.fn().mockImplementation((ops) => Promise.all(ops)),
-    };
-
-    paystackGateway = {
-      initiatePayment: jest.fn().mockResolvedValue(fakeInitiateResult),
-      verifyWebhookSignature: jest.fn().mockReturnValue(true),
-      parseWebhookEvent: jest.fn().mockReturnValue({
-        event: 'charge.success',
-        reference: 'ref-1',
-        amount: 500000,
-      }),
-      disburseToArtisan: jest.fn().mockResolvedValue({
-        success: true,
-        transferCode: 'TRF_stub',
-        message: 'ok',
-      }),
-      createRecipient: jest
-        .fn()
-        .mockResolvedValue({ recipientCode: 'RCP_stub' }),
-      verifyBankAccount: jest
-        .fn()
-        .mockResolvedValue({ accountName: 'Test Name' }),
-      verifyTransaction: jest.fn().mockResolvedValue({ paid: false }),
+      $transaction: jest.fn().mockImplementation((arg) =>
+        typeof arg === 'function' ? arg(prisma) : Promise.all(arg),
+      ),
     };
 
     flutterwaveGateway = {
@@ -108,11 +105,12 @@ describe('PaymentsService', () => {
       parseWebhookEvent: jest.fn().mockReturnValue({
         event: 'charge.completed',
         reference: 'ref-1',
-        amount: 5000,
+        amount: 5000000,
       }),
       disburseToArtisan: jest.fn().mockResolvedValue({ success: true }),
       verifyBankAccount: jest.fn().mockResolvedValue({ accountName: 'JOHN DOE' }),
       verifyTransaction: jest.fn().mockResolvedValue({ paid: false }),
+      refundPayment: jest.fn().mockResolvedValue({ success: true, message: 'ok' }),
     };
 
     configService = { get: jest.fn().mockReturnValue(5) };
@@ -125,46 +123,33 @@ describe('PaymentsService', () => {
 
     service = new PaymentsService(
       prisma as unknown as PrismaService,
-      paystackGateway,
       flutterwaveGateway,
       configService,
       notificationsService,
       emailService,
     );
-    void PAYSTACK_GATEWAY; // suppress unused import lint
+    void FLUTTERWAVE_GATEWAY;
   });
 
   // ─── initiate ────────────────────────────────────────────────────────────────
   describe('initiate', () => {
-    it('creates a Paystack payment for a confirmed NGN booking', async () => {
-      prisma.booking.findUnique.mockResolvedValue(makeBooking());
+    it('creates a Flutterwave payment for a confirmed NGN booking using authoritative totalAmount', async () => {
+      prisma.booking.findUnique.mockResolvedValue(makeBooking({ totalAmount: 25000 }));
       prisma.payment.findUnique.mockResolvedValue(null);
-      prisma.payment.upsert.mockResolvedValue(makePayment());
+      prisma.payment.upsert.mockResolvedValue(makePayment({ amount: 25000 }));
 
       const dto = { currency: 'NGN' };
       const result = await service.initiate('user-1', 'booking-1', dto);
 
-      expect(paystackGateway.initiatePayment).toHaveBeenCalledWith(
-        expect.objectContaining({ currency: 'NGN', bookingId: 'booking-1' }),
+      expect(flutterwaveGateway.initiatePayment).toHaveBeenCalledWith(
+        expect.objectContaining({
+          currency: 'NGN',
+          bookingId: 'booking-1',
+          amount: 2500000,
+        }),
       );
       expect(prisma.payment.upsert).toHaveBeenCalled();
-      expect(result).toEqual(expect.objectContaining({ gateway: 'PAYSTACK' }));
-    });
-
-    it('uses Flutterwave for NGN bookings when gateway is FLUTTERWAVE', async () => {
-      prisma.booking.findUnique.mockResolvedValue(makeBooking());
-      prisma.payment.findUnique.mockResolvedValue(null);
-      prisma.payment.upsert.mockResolvedValue(
-        makePayment({ currency: 'NGN', gateway: 'FLUTTERWAVE' }),
-      );
-
-      await service.initiate('user-1', 'booking-1', {
-        currency: 'NGN',
-        gateway: 'FLUTTERWAVE',
-      });
-
-      expect(flutterwaveGateway.initiatePayment).toHaveBeenCalled();
-      expect(paystackGateway.initiatePayment).not.toHaveBeenCalled();
+      expect(result).toEqual(expect.objectContaining({ gateway: 'FLUTTERWAVE' }));
     });
 
     it('throws BadRequestException for unsupported currencies', async () => {
@@ -192,9 +177,16 @@ describe('PaymentsService', () => {
       ).rejects.toBeInstanceOf(ForbiddenException);
     });
 
-    it('throws BadRequestException when booking is still PENDING', async () => {
-      prisma.booking.findUnique.mockResolvedValue(
+    it('throws BadRequestException when booking is PENDING or already IN_PROGRESS', async () => {
+      prisma.booking.findUnique.mockResolvedValueOnce(
         makeBooking({ status: BookingStatus.PENDING }),
+      );
+      await expect(
+        service.initiate('user-1', 'booking-1', { currency: 'NGN' }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      prisma.booking.findUnique.mockResolvedValueOnce(
+        makeBooking({ status: BookingStatus.IN_PROGRESS }),
       );
       await expect(
         service.initiate('user-1', 'booking-1', { currency: 'NGN' }),
@@ -261,35 +253,24 @@ describe('PaymentsService', () => {
     });
   });
 
-  // ─── handlePaystackWebhook ───────────────────────────────────────────────────
-  describe('handlePaystackWebhook', () => {
-    it('marks payment as HELD on charge.success', async () => {
-      const payment = makePayment({ status: PaymentStatus.PENDING });
-      prisma.payment.findFirst.mockResolvedValue(payment);
-      prisma.booking.findUnique.mockResolvedValue({ customerId: 'user-1' });
-      prisma.payment.update.mockResolvedValue({
-        ...payment,
-        status: PaymentStatus.HELD,
+  // ─── Flutterwave Webhook: Instant Protected Materials Deposit Release ───────
+  describe('handleFlutterwaveWebhook', () => {
+    it('marks payment HELD, transitions CONFIRMED -> IN_PROGRESS, releases materials deposit immediately with materialProofDeadline, credits wallet ledger, and pushes DEPOSIT_RELEASED to both parties', async () => {
+      const payment = makePayment({
+        status: PaymentStatus.PENDING,
+        amount: 50000,
       });
-      prisma.notification.create.mockResolvedValue({});
-      prisma.$transaction.mockResolvedValue([]);
-
-      await expect(
-        service.handlePaystackWebhook(
-          '{"event":"charge.success","data":{"reference":"ref-1","amount":500000}}',
-          'sig',
-        ),
-      ).resolves.not.toThrow();
-
-      expect(paystackGateway.verifyWebhookSignature).toHaveBeenCalled();
-    });
-
-    it('notifies both customer and artisan via in-app and push notifications on payment', async () => {
-      const payment = makePayment({ status: PaymentStatus.PENDING });
       prisma.payment.findFirst.mockResolvedValue(payment);
       prisma.booking.findUnique.mockResolvedValue({
+        id: 'booking-1',
         customerId: 'user-1',
+        artisanProfileId: 'profile-1',
         status: BookingStatus.CONFIRMED,
+        scheduledDate: new Date(Date.now() + 2 * 60 * 60 * 1000),
+        timeSlot: '15:00 - 17:00',
+        depositAmount: 15000,
+        balanceAmount: 35000,
+        depositStatus: DepositStatus.PENDING,
         customer: {
           email: 'jane@example.com',
           firstName: 'Jane',
@@ -297,99 +278,172 @@ describe('PaymentsService', () => {
         },
         artisanProfile: {
           userId: 'artisan-user-1',
-          user: { email: 'artisan@example.com', firstName: 'Tunde' },
+          user: { email: 'artisan@example.com', firstName: 'Musa' },
         },
       });
-      prisma.payment.update.mockResolvedValue({
-        ...payment,
-        status: PaymentStatus.HELD,
-      });
 
-      await service.handlePaystackWebhook(
-        '{"event":"charge.success","data":{"reference":"ref-1","amount":500000}}',
-        'sig',
+      await service.handleFlutterwaveWebhook(
+        '{"event":"charge.completed","data":{"tx_ref":"ref-1","amount":50000,"status":"successful"}}',
+        'flw-sig',
       );
 
-      expect(prisma.notification.create).toHaveBeenCalledWith({
+      expect(prisma.booking.update).toHaveBeenCalledWith({
+        where: { id: 'booking-1' },
         data: expect.objectContaining({
-          userId: 'artisan-user-1',
-          bookingId: 'booking-1',
-          title: 'Customer payment received',
-          body: expect.stringContaining('Jane Doe has paid NGN 5,000'),
+          status: BookingStatus.IN_PROGRESS,
+          depositStatus: DepositStatus.RELEASED,
+          depositReleasedAt: expect.any(Date),
+          materialProofDeadline: expect.any(Date),
         }),
       });
+
+      expect(prisma.artisanWalletLedger.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          artisanProfileId: 'profile-1',
+          bookingId: 'booking-1',
+          type: WalletLedgerEntryType.DEPOSIT_RELEASE,
+          amount: 15000,
+          idempotencyKey: 'deposit:booking-1',
+        }),
+      });
+
       expect(notificationsService.sendPushToUser).toHaveBeenCalledWith(
         'user-1',
-        expect.objectContaining({ title: 'Payment received' }),
+        expect.objectContaining({
+          data: {
+            bookingId: 'booking-1',
+            type: NotificationType.DEPOSIT_RELEASED,
+          },
+        }),
       );
       expect(notificationsService.sendPushToUser).toHaveBeenCalledWith(
         'artisan-user-1',
         expect.objectContaining({
-          title: 'Customer payment received',
-          body: expect.stringContaining('Jane Doe has paid NGN 5,000'),
+          data: {
+            bookingId: 'booking-1',
+            type: NotificationType.DEPOSIT_RELEASED,
+          },
         }),
       );
-      expect(emailService.sendEmail).toHaveBeenCalledWith(
-        expect.objectContaining({
-          to: 'jane@example.com',
-          subject: 'FixConnect – Payment Received',
-        }),
+    });
+
+    it('transitions CONFIRMED -> IN_PROGRESS without deposit credit when depositAmount is 0', async () => {
+      const payment = makePayment({
+        status: PaymentStatus.PENDING,
+        amount: 20000,
+      });
+      prisma.payment.findFirst.mockResolvedValue(payment);
+      prisma.booking.findUnique.mockResolvedValue({
+        id: 'booking-1',
+        customerId: 'user-1',
+        artisanProfileId: 'profile-1',
+        status: BookingStatus.CONFIRMED,
+        scheduledDate: new Date(),
+        timeSlot: '09:00 - 11:00',
+        depositAmount: 0,
+        balanceAmount: 20000,
+        depositStatus: DepositStatus.NONE,
+        customer: { email: 'jane@example.com', firstName: 'Jane', lastName: 'Doe' },
+        artisanProfile: {
+          userId: 'artisan-user-1',
+          user: { email: 'artisan@example.com', firstName: 'Musa' },
+        },
+      });
+
+      await service.handleFlutterwaveWebhook(
+        '{"event":"charge.completed","data":{"tx_ref":"ref-1","amount":20000,"status":"successful"}}',
+        'flw-sig',
       );
-      expect(emailService.sendEmail).toHaveBeenCalledWith(
+
+      expect(prisma.booking.update).toHaveBeenCalledWith({
+        where: { id: 'booking-1' },
+        data: { status: BookingStatus.IN_PROGRESS },
+      });
+      expect(prisma.artisanWalletLedger.create).not.toHaveBeenCalled();
+      expect(notificationsService.sendPushToUser).toHaveBeenCalledWith(
+        'user-1',
         expect.objectContaining({
-          to: 'artisan@example.com',
-          subject: 'FixConnect – Customer Payment Received',
-          text: expect.stringContaining('Jane Doe has paid NGN 5,000'),
+          data: {
+            bookingId: 'booking-1',
+            type: NotificationType.PAYMENT_SUCCESS,
+          },
         }),
       );
     });
 
     it('throws ForbiddenException when signature is invalid', async () => {
-      paystackGateway.verifyWebhookSignature.mockReturnValue(false);
+      flutterwaveGateway.verifyWebhookSignature.mockReturnValue(false);
       await expect(
-        service.handlePaystackWebhook('{}', 'bad-sig'),
+        service.handleFlutterwaveWebhook('{}', 'bad-sig'),
       ).rejects.toBeInstanceOf(ForbiddenException);
     });
   });
 
-  // ─── releaseToArtisan ────────────────────────────────────────────────────────
-  describe('releaseToArtisan', () => {
+  // ─── releaseFinalBalanceInTx / releaseToArtisan ─────────────────────────────
+  describe('releaseToArtisan & two-stage balance release', () => {
     it('skips when payment does not exist', async () => {
+      prisma.booking.findUnique.mockResolvedValue(makeBooking());
       prisma.payment.findUnique.mockResolvedValue(null);
-      await expect(
-        service.releaseToArtisan('booking-1'),
-      ).resolves.not.toThrow();
-      expect(paystackGateway.disburseToArtisan).not.toHaveBeenCalled();
+      const res = await service.releaseToArtisan('booking-1');
+      expect(res.released).toBe(false);
+      expect(prisma.artisanWalletLedger.create).not.toHaveBeenCalled();
     });
 
     it('skips when payment status is not HELD', async () => {
+      prisma.booking.findUnique.mockResolvedValue(makeBooking());
       prisma.payment.findUnique.mockResolvedValue(
         makePayment({ status: PaymentStatus.PENDING }),
       );
-      await expect(
-        service.releaseToArtisan('booking-1'),
-      ).resolves.not.toThrow();
-      expect(paystackGateway.disburseToArtisan).not.toHaveBeenCalled();
+      const res = await service.releaseToArtisan('booking-1');
+      expect(res.released).toBe(false);
+      expect(prisma.artisanWalletLedger.create).not.toHaveBeenCalled();
     });
 
-    it('marks HELD payment as RELEASED for artisan earnings balance', async () => {
+    it('releases ONLY balanceAmount (NOT totalAmount) when depositStatus is RELEASED and allocates 2% of platform fee to ProtectionReserveLedger', async () => {
+      prisma.booking.findUnique.mockResolvedValue(
+        makeBooking({
+          totalAmount: 100000,
+          depositAmount: 30000,
+          balanceAmount: 70000,
+          depositStatus: DepositStatus.RELEASED,
+        }),
+      );
       prisma.payment.findUnique.mockResolvedValue(
         makePayment({
           status: PaymentStatus.HELD,
-          amount: 5000,
+          amount: 100000,
           currency: 'NGN',
         }),
       );
-      prisma.payment.update.mockResolvedValue({});
 
-      await service.releaseToArtisan('booking-1');
+      const res = await service.releaseToArtisan('booking-1');
 
-      expect(prisma.payment.update).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: { bookingId: 'booking-1' },
-          data: expect.objectContaining({ status: PaymentStatus.RELEASED }),
+      expect(res).toEqual({
+        released: true,
+        balanceToRelease: 70000,
+        platformCommission: 3500,
+        netPayout: 66500,
+        reserveShare: 70,
+      });
+
+      expect(prisma.artisanWalletLedger.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          artisanProfileId: 'profile-1',
+          bookingId: 'booking-1',
+          type: WalletLedgerEntryType.COMPLETION_RELEASE,
+          amount: 66500,
+          idempotencyKey: 'completion:booking-1',
         }),
-      );
+      });
+
+      expect(prisma.protectionReserveLedger.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          bookingId: 'booking-1',
+          type: ProtectionReserveEntryType.FEE_ALLOCATION,
+          amount: 70,
+          idempotencyKey: 'reserve:booking-1',
+        }),
+      });
     });
   });
 });

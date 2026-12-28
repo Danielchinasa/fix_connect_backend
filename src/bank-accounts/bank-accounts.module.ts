@@ -7,7 +7,7 @@ import { BankAccountsController } from './bank-accounts.controller';
 
 @Module({
   imports: [
-    GatewaysModule, // provides PAYSTACK_GATEWAY for account verification
+    GatewaysModule, // provides FLUTTERWAVE_GATEWAY for account verification
   ],
   controllers: [BankAccountsController],
   providers: [BankAccountsService],

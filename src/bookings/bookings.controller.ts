@@ -13,7 +13,10 @@ import {
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
-import { FilesInterceptor } from '@nestjs/platform-express';
+import {
+  FileFieldsInterceptor,
+  FilesInterceptor,
+} from '@nestjs/platform-express';
 import { BookingStatus, Role } from '@prisma/client';
 import { diskStorage } from 'multer';
 import { extname } from 'path';
@@ -23,10 +26,13 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import type { JwtPayload } from '../auth/types/jwt-payload.type';
 import { BookingsService } from './bookings.service';
+import { AcceptQuoteDto } from './dto/accept-quote.dto';
 import { CompleteBookingDto } from './dto/complete-booking.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
+import { CreateProtectionClaimDto } from './dto/create-protection-claim.dto';
 import { SubmitQuoteDto } from './dto/submit-quote.dto';
 import { UpdateBookingStatusDto } from './dto/update-booking-status.dto';
+import { UploadMaterialProofDto } from './dto/upload-material-proof.dto';
 
 function createBookingUploadConfig(destination: string, prefix: string) {
   return {
@@ -82,14 +88,22 @@ const bookingProofUploadConfig = createBookingUploadConfig(
   'proof',
 );
 
+const materialProofUploadConfig = createBookingUploadConfig(
+  './uploads/bookings/materials',
+  'material',
+);
+
 // ─── Access control summary ───────────────────────────────────────────────────
-//  POST   /bookings                  → CUSTOMER only (create a booking request)
-//  GET    /bookings/my               → CUSTOMER — their own bookings
-//  GET    /bookings/artisan          → ARTISAN  — bookings assigned to them
-//  GET    /bookings/:id              → any authenticated party to the booking
-//  PATCH  /bookings/:id/quote        → ARTISAN  — submit a price quote
-//  PATCH  /bookings/:id/accept-quote → CUSTOMER — accept the artisan's quote
-//  PATCH  /bookings/:id/status       → any authenticated party (rules enforced in service)
+//  POST   /bookings                      → CUSTOMER only (create a booking request)
+//  GET    /bookings/my                   → CUSTOMER — their own bookings
+//  GET    /bookings/artisan              → ARTISAN  — bookings assigned to them
+//  GET    /bookings/:id                  → any authenticated party to the booking
+//  PATCH  /bookings/:id/quote            → ARTISAN  — submit itemized quote + materials deposit
+//  PATCH  /bookings/:id/accept-quote     → CUSTOMER — accept quote (optionally provide own materials)
+//  POST   /bookings/:id/material-proof   → ARTISAN  — upload 1–3 material receipt/photo proofs
+//  POST   /bookings/:id/protection-claim → CUSTOMER — file deposit protection claim
+//  PATCH  /bookings/:id/status           → any authenticated party (rules enforced in service)
+//  POST   /bookings/:id/complete         → ARTISAN  — mark work complete with proof photos
 @Controller('bookings')
 @UseGuards(JwtAuthGuard, RolesGuard)
 export class BookingsController {
@@ -103,7 +117,9 @@ export class BookingsController {
     @Body() dto: CreateBookingDto,
     @UploadedFiles() files?: Express.Multer.File[],
   ) {
-    const imageUrls = (files ?? []).map((f) => `/uploads/bookings/${f.filename}`);
+    const imageUrls = (files ?? []).map(
+      (f) => `/uploads/bookings/${f.filename}`,
+    );
     return this.service.create(customerId, dto, imageUrls);
   }
 
@@ -148,8 +164,64 @@ export class BookingsController {
   @Patch(':id/accept-quote')
   @Roles(Role.CUSTOMER)
   @HttpCode(HttpStatus.OK)
-  acceptQuote(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
-    return this.service.acceptQuote(id, user);
+  acceptQuote(
+    @Param('id') id: string,
+    @Body() dto: AcceptQuoteDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.service.acceptQuote(id, user, dto);
+  }
+
+  // Artisan uploads 1–3 material purchase receipts / material proof photos.
+  @Post(':id/material-proof')
+  @Roles(Role.ARTISAN)
+  @HttpCode(HttpStatus.OK)
+  @UseInterceptors(
+    FileFieldsInterceptor(
+      [
+        { name: 'images', maxCount: 3 },
+        { name: 'images[]', maxCount: 3 },
+      ],
+      materialProofUploadConfig,
+    ),
+  )
+  uploadMaterialProof(
+    @Param('id') id: string,
+    @Body() dto: UploadMaterialProofDto,
+    @CurrentUser() user: JwtPayload,
+    @UploadedFiles()
+    files?: {
+      images?: Express.Multer.File[];
+      'images[]'?: Express.Multer.File[];
+    },
+  ) {
+    const allFiles = [...(files?.images ?? []), ...(files?.['images[]'] ?? [])];
+    if (allFiles.length < 1) {
+      throw new BadRequestException(
+        'At least 1 material proof image is required',
+      );
+    }
+    if (allFiles.length > 3) {
+      throw new BadRequestException(
+        'At most 3 material proof images can be uploaded at once',
+      );
+    }
+    const imageUrls = allFiles.map(
+      (f) => `/uploads/bookings/materials/${f.filename}`,
+    );
+    return this.service.uploadMaterialProof(id, imageUrls, dto.note, user);
+  }
+
+  // Customer files a Deposit Protection Claim if artisan vanishes / misuses released deposit.
+  @Post(':id/protection-claim')
+  @Roles(Role.CUSTOMER)
+  @HttpCode(HttpStatus.OK)
+  createProtectionClaim(
+    @Param('id') id: string,
+    @Body() dto: CreateProtectionClaimDto,
+    @CurrentUser() user: JwtPayload,
+  ) {
+    return this.service.createProtectionClaim(id, dto, user);
   }
 
   @Patch(':id/status')

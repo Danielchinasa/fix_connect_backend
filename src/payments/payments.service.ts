@@ -23,19 +23,34 @@ import {
 import { ConfigService } from '@nestjs/config';
 import {
   BookingStatus,
+  DepositStatus,
   NotificationType,
   PaymentStatus,
+  Prisma,
+  ProtectionReserveEntryType,
+  WalletLedgerEntryType,
   WithdrawalStatus,
 } from '@prisma/client';
+import {
+  computeMaterialProofDeadline,
+  toMoneyNumber,
+} from '../common/utils/escrow.util';
 import { EmailService } from '../email/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
-import {
-  FLUTTERWAVE_GATEWAY,
-  PAYSTACK_GATEWAY,
-} from './gateways/payment-gateway.interface';
+import { FLUTTERWAVE_GATEWAY } from './gateways/payment-gateway.interface';
 import type { PaymentGatewayInterface } from './gateways/payment-gateway.interface';
 import { InitiatePaymentDto } from './dto/initiate-payment.dto';
+
+const PROTECTION_RESERVE_FEE_SHARE = 0.02; // 2% of platform fee allocated to Deposit Protection Reserve
+
+export interface EscrowReleaseResult {
+  released: boolean;
+  balanceToRelease: number;
+  platformCommission: number;
+  netPayout: number;
+  reserveShare: number;
+}
 
 @Injectable()
 export class PaymentsService {
@@ -44,8 +59,6 @@ export class PaymentsService {
 
   constructor(
     private readonly prisma: PrismaService,
-    @Inject(PAYSTACK_GATEWAY)
-    private readonly paystackGateway: PaymentGatewayInterface,
     @Inject(FLUTTERWAVE_GATEWAY)
     private readonly flutterwaveGateway: PaymentGatewayInterface,
     private readonly configService: ConfigService,
@@ -95,10 +108,7 @@ export class PaymentsService {
       );
     }
 
-    if (
-      booking.status === BookingStatus.CANCELLED ||
-      booking.status === BookingStatus.DISPUTED
-    ) {
+    if (booking.status !== BookingStatus.CONFIRMED) {
       throw new BadRequestException(
         `Cannot pay for a booking with status '${booking.status}'`,
       );
@@ -118,14 +128,13 @@ export class PaymentsService {
       );
     }
 
-    // ── 4. Select gateway (NGN only: Paystack or Flutterwave) ────────────────
+    // ── 4. Select Flutterwave (NGN) ──────────────────────────────────────────
     const currency = dto.currency;
     if (currency !== 'NGN') {
       throw new BadRequestException('Only NGN currency is currently supported');
     }
-    const gateway = this.selectGateway(currency, dto.gateway);
-    const gatewayName =
-      dto.gateway === 'FLUTTERWAVE' ? 'FLUTTERWAVE' : 'PAYSTACK';
+    const gateway = this.flutterwaveGateway;
+    const gatewayName = 'FLUTTERWAVE';
 
     // Unique reference we generate (used to reconcile the webhook event)
     const reference = `fc_${bookingId.slice(-8)}_${Date.now()}`;
@@ -168,6 +177,7 @@ export class PaymentsService {
       },
       update: {
         // Allow re-initiating a PENDING / FAILED payment (e.g. user reopens flow)
+        amount: booking.totalAmount,
         gateway: gatewayName,
         paystackReference: gatewayResult.gatewayReference,
         paystackAccessCode: gatewayResult.accessCode ?? null,
@@ -223,74 +233,17 @@ export class PaymentsService {
     // This handles: local dev (no webhook), slow webhooks, or missed events.
     // If the gateway confirms payment, we process it exactly as the webhook would.
     if (payment.status === PaymentStatus.PENDING && payment.paystackReference) {
-      const gateway = this.selectGateway(payment.currency, payment.gateway);
-      const result = await gateway.verifyTransaction(payment.paystackReference);
+      const result = await this.flutterwaveGateway.verifyTransaction(
+        payment.paystackReference,
+      );
       if (result?.paid) {
-        await this.markPaymentHeld(
-          payment.paystackReference,
-          result.amount,
-          'paystackReference',
-        );
+        await this.markPaymentHeld(payment.paystackReference);
         // Return the freshly updated record
         return this.prisma.payment.findUnique({ where: { bookingId } });
       }
     }
 
     return payment;
-  }
-
-  /**
-   * Process an incoming Paystack webhook.
-   * The controller passes the raw body string and the x-paystack-signature header.
-   * We verify the signature then update the payment status.
-   */
-  async handlePaystackWebhook(
-    payload: string,
-    signature: string,
-  ): Promise<void> {
-    if (!this.paystackGateway.verifyWebhookSignature(payload, signature)) {
-      throw new ForbiddenException('Invalid Paystack webhook signature');
-    }
-
-    const { event, reference, amount } =
-      this.paystackGateway.parseWebhookEvent(payload);
-    this.logger.log(`[Paystack Webhook] event=${event} | ref=${reference}`);
-
-    if (event === 'charge.success') {
-      await this.markPaymentHeld(reference, amount, 'paystackReference');
-    } else if (event === 'transfer.success') {
-      await this.prisma.withdrawal.updateMany({
-        where: { reference },
-        data: { status: WithdrawalStatus.COMPLETED },
-      });
-    } else if (event === 'transfer.failed' || event === 'transfer.reversed') {
-      await this.prisma.withdrawal.updateMany({
-        where: { reference },
-        data: {
-          status: WithdrawalStatus.FAILED,
-          failureReason: `Paystack webhook: ${event}`,
-        },
-      });
-    } else if (event === 'refund.processed') {
-      await this.prisma.payment.updateMany({
-        where: { paystackReference: reference },
-        data: { status: PaymentStatus.REFUNDED, refundedAt: new Date() },
-      });
-    } else if (event === 'charge.dispute.create') {
-      const payment = await this.prisma.payment.findFirst({
-        where: { paystackReference: reference },
-        select: { bookingId: true },
-      });
-      if (payment) {
-        await this.prisma.booking.update({
-          where: { id: payment.bookingId },
-          data: {
-            status: BookingStatus.DISPUTED,
-            statusReason: 'Gateway chargeback/dispute opened',
-          },
-        });
-      }
-    }
   }
 
   /**
@@ -306,7 +259,7 @@ export class PaymentsService {
       throw new ForbiddenException('Invalid Flutterwave webhook signature');
     }
 
-    const { event, reference, amount } =
+    const { event, reference } =
       this.flutterwaveGateway.parseWebhookEvent(payload);
     this.logger.log(`[Flutterwave Webhook] event=${event} | ref=${reference}`);
 
@@ -316,7 +269,7 @@ export class PaymentsService {
       const body = JSON.parse(payload) as Record<string, any>;
       const status = ((body.data?.status as string) ?? '').toLowerCase();
       if (status === 'successful' || status === 'completed') {
-        await this.markPaymentHeld(reference, amount, 'paystackReference');
+        await this.markPaymentHeld(reference);
       }
     } else if (event === 'transfer.completed') {
       const body = JSON.parse(payload) as Record<string, any>;
@@ -353,12 +306,11 @@ export class PaymentsService {
   }
 
   /**
-   * Resolve a Nigerian bank account number against a bank code to get the account holder name.
+   * Resolve a Nigerian bank account number against a bank code via Flutterwave.
    */
   async resolveAccount(
     bankCode: string,
     accountNumber: string,
-    gateway?: 'FLUTTERWAVE' | 'PAYSTACK',
   ): Promise<{ accountName: string }> {
     if (!bankCode || !accountNumber) {
       throw new BadRequestException(
@@ -366,54 +318,233 @@ export class PaymentsService {
       );
     }
 
-    const selected =
-      gateway === 'PAYSTACK' ? this.paystackGateway : this.flutterwaveGateway;
-    return selected.verifyBankAccount({ bankCode, accountNumber });
+    return this.flutterwaveGateway.verifyBankAccount({
+      bankCode,
+      accountNumber,
+    });
   }
 
   /**
-   * Release escrow funds for a completed booking into the artisan's available
-   * earnings balance (wallet). The artisan can then withdraw to their verified
-   * bank account via POST /artisans/withdrawals.
+   * Atomically releases the remaining escrow balance (balanceAmount, NOT totalAmount
+   * when depositAmount was already released) minus platform commission into the
+   * artisan's wallet ledger, and allocates 2% of FixConnect's platform fee into
+   * ProtectionReserveLedger — all within the caller's Prisma transaction.
    */
-  async releaseToArtisan(bookingId: string): Promise<void> {
-    const payment = await this.prisma.payment.findUnique({
-      where: { bookingId },
+  async releaseFinalBalanceInTx(
+    tx: Prisma.TransactionClient,
+    booking: {
+      id: string;
+      artisanProfileId: string;
+      depositAmount?: unknown;
+      balanceAmount?: unknown;
+      depositStatus?: DepositStatus;
+      totalAmount?: number | null;
+    },
+  ): Promise<EscrowReleaseResult> {
+    const payment = await tx.payment.findUnique({
+      where: { bookingId: booking.id },
     });
 
     if (!payment) {
       this.logger.warn(
-        `[Release] No payment record for booking ${bookingId} — nothing to release`,
+        `[Release] No payment record for booking ${booking.id} — nothing to release`,
       );
-      return;
+      return {
+        released: false,
+        balanceToRelease: 0,
+        platformCommission: 0,
+        netPayout: 0,
+        reserveShare: 0,
+      };
     }
 
     if (payment.status !== PaymentStatus.HELD) {
       this.logger.warn(
-        `[Release] Payment for booking ${bookingId} is not HELD (status: ${payment.status}) — skipping`,
+        `[Release] Payment for booking ${booking.id} is not HELD (status: ${payment.status}) — skipping`,
       );
-      return;
+      return {
+        released: false,
+        balanceToRelease: 0,
+        platformCommission: 0,
+        netPayout: 0,
+        reserveShare: 0,
+      };
     }
 
-    const commission = (this.commissionPercent / 100) * payment.amount;
-    const payout = payment.amount - commission;
+    const depositAmt = toMoneyNumber(booking.depositAmount);
+    const balanceAmt = toMoneyNumber(booking.balanceAmount);
 
-    await this.prisma.payment.update({
-      where: { bookingId },
-      data: { status: PaymentStatus.RELEASED, releasedAt: new Date() },
-    });
+    let balanceToRelease: number;
+    if (booking.depositStatus === DepositStatus.RELEASED) {
+      balanceToRelease =
+        balanceAmt > 0
+          ? balanceAmt
+          : Math.max(0, Number((payment.amount - depositAmt).toFixed(2)));
+    } else if (balanceAmt > 0 && depositAmt === 0) {
+      balanceToRelease = balanceAmt;
+    } else {
+      balanceToRelease = payment.amount;
+    }
+
+    const settings = await (tx.platformSetting
+      ? tx.platformSetting.findUnique({ where: { id: 'default' } })
+      : Promise.resolve(null));
+    const commissionRate =
+      settings?.commissionPercent ?? this.commissionPercent;
+
+    const platformCommission = Number(
+      ((balanceToRelease * commissionRate) / 100).toFixed(2),
+    );
+    const netPayout = Number(
+      Math.max(0, balanceToRelease - platformCommission).toFixed(2),
+    );
+    const reserveShare = Number(
+      (platformCommission * PROTECTION_RESERVE_FEE_SHARE).toFixed(2),
+    );
+
+    // Conditional update prevents double-release in concurrent transactions
+    const updateRes = tx.payment.updateMany
+      ? await tx.payment.updateMany({
+          where: { bookingId: booking.id, status: PaymentStatus.HELD },
+          data: { status: PaymentStatus.RELEASED, releasedAt: new Date() },
+        })
+      : await tx.payment
+          .update({
+            where: { bookingId: booking.id },
+            data: { status: PaymentStatus.RELEASED, releasedAt: new Date() },
+          })
+          .then(() => ({ count: 1 }));
+
+    if (updateRes.count === 0) {
+      return {
+        released: false,
+        balanceToRelease: 0,
+        platformCommission: 0,
+        netPayout: 0,
+        reserveShare: 0,
+      };
+    }
+
+    if (tx.artisanWalletLedger) {
+      await tx.artisanWalletLedger.create({
+        data: {
+          artisanProfileId: booking.artisanProfileId,
+          bookingId: booking.id,
+          type: WalletLedgerEntryType.COMPLETION_RELEASE,
+          amount: netPayout,
+          idempotencyKey: `completion:${booking.id}`,
+          note: `Final escrow balance released (balance: ₦${balanceToRelease}, commission: ${commissionRate}% = ₦${platformCommission})`,
+        },
+      });
+    }
+
+    if (reserveShare > 0 && tx.protectionReserveLedger) {
+      await tx.protectionReserveLedger.create({
+        data: {
+          bookingId: booking.id,
+          type: ProtectionReserveEntryType.FEE_ALLOCATION,
+          amount: reserveShare,
+          idempotencyKey: `reserve:${booking.id}`,
+          note: `2% of ₦${platformCommission} platform fee allocated to Deposit Protection Reserve`,
+        },
+      });
+    }
 
     this.logger.log(
-      `[Release] Escrow released to artisan balance | booking=${bookingId} | ` +
-        `total=₦${payment.amount} | commission=${this.commissionPercent}% (₦${commission.toFixed(2)}) | net=₦${payout.toFixed(2)}`,
+      `[Release] Escrow balance released to artisan wallet | booking=${booking.id} | ` +
+        `balance=₦${balanceToRelease} | commission=${commissionRate}% (₦${platformCommission.toFixed(2)}) | ` +
+        `net=₦${netPayout.toFixed(2)} | reserve=₦${reserveShare.toFixed(2)}`,
     );
+
+    return {
+      released: true,
+      balanceToRelease,
+      platformCommission,
+      netPayout,
+      reserveShare,
+    };
   }
 
   /**
-   * Refund a HELD payment back to the customer (used when a dispute is resolved
-   * in the customer's favor or a paid booking is cancelled by admin).
+   * Release escrow funds for a completed booking into the artisan's available
+   * earnings balance (wallet). Runs atomically inside a Prisma transaction.
    */
-  async refundBooking(bookingId: string, reason?: string): Promise<void> {
+  async releaseToArtisan(bookingId: string): Promise<EscrowReleaseResult> {
+    return this.prisma.$transaction(async (tx) => {
+      const booking = await tx.booking.findUnique({
+        where: { id: bookingId },
+        select: {
+          id: true,
+          artisanProfileId: true,
+          depositAmount: true,
+          balanceAmount: true,
+          depositStatus: true,
+          totalAmount: true,
+        },
+      });
+
+      if (!booking) {
+        const payment = await tx.payment.findUnique({ where: { bookingId } });
+        if (!payment || payment.status !== PaymentStatus.HELD) {
+          return {
+            released: false,
+            balanceToRelease: 0,
+            platformCommission: 0,
+            netPayout: 0,
+            reserveShare: 0,
+          };
+        }
+        return this.releaseFinalBalanceInTx(tx, {
+          id: bookingId,
+          artisanProfileId: '',
+          totalAmount: payment.amount,
+          balanceAmount: payment.amount,
+          depositAmount: 0,
+          depositStatus: DepositStatus.NONE,
+        });
+      }
+
+      return this.releaseFinalBalanceInTx(tx, booking);
+    });
+  }
+
+  /**
+   * Executes only the payment gateway refund call for a HELD payment.
+   * Used when the caller wants to commit payment + booking + ledger updates in one DB transaction.
+   */
+  async executeGatewayRefund(
+    payment: {
+      currency: string;
+      gateway: string;
+      paystackReference: string | null;
+      amount: number;
+    },
+    amountOverride?: number,
+  ): Promise<void> {
+    if (!payment.paystackReference) return;
+    const refundAmount = amountOverride ?? payment.amount;
+    if (refundAmount <= 0) return;
+
+    if (this.flutterwaveGateway.refundPayment) {
+      const res = await this.flutterwaveGateway.refundPayment(
+        payment.paystackReference,
+        Math.round(refundAmount * 100),
+      );
+      if (!res.success) {
+        throw new BadRequestException(`Gateway refund failed: ${res.message}`);
+      }
+    }
+  }
+
+  /**
+   * Refund a HELD payment back to the customer (used when a dispute or
+   * protection claim is resolved in the customer's favor).
+   */
+  async refundBooking(
+    bookingId: string,
+    reason?: string,
+    amountOverride?: number,
+  ): Promise<void> {
     const payment = await this.prisma.payment.findUnique({
       where: { bookingId },
     });
@@ -422,18 +553,7 @@ export class PaymentsService {
       return;
     }
 
-    if (payment.paystackReference) {
-      const gateway = this.selectGateway(payment.currency, payment.gateway);
-      if (gateway.refundPayment) {
-        const res = await gateway.refundPayment(
-          payment.paystackReference,
-          Math.round(payment.amount * 100),
-        );
-        if (!res.success) {
-          throw new BadRequestException(`Gateway refund failed: ${res.message}`);
-        }
-      }
-    }
+    await this.executeGatewayRefund(payment, amountOverride);
 
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
@@ -446,9 +566,10 @@ export class PaymentsService {
     });
 
     if (booking) {
+      const refundedAmount = amountOverride ?? payment.amount;
       const body =
         reason?.trim() ||
-        `Your payment of ${payment.currency} ${payment.amount.toLocaleString('en-NG')} has been refunded.`;
+        `Your payment of ${payment.currency} ${refundedAmount.toLocaleString('en-NG')} has been refunded.`;
       await this.prisma.notification.create({
         data: {
           userId: booking.customerId,
@@ -477,29 +598,10 @@ export class PaymentsService {
   // ─────────────────────────────────────────────────────────────────────────────
 
   /**
-   * Choose a gateway (NGN only: Flutterwave or Paystack).
-   */
-  private selectGateway(
-    _currency: string,
-    gateway?: string,
-  ): PaymentGatewayInterface {
-    if (gateway === 'FLUTTERWAVE') return this.flutterwaveGateway;
-    return this.paystackGateway;
-  }
-
-  /**
    * Find the payment by gateway reference, mark it as HELD (escrow received),
-   * and create an in-app notification for the customer.
-   *
-   * @param reference   The gateway reference stored during initiation
-   * @param _amount     Amount in smallest unit (currently unused — we trust our stored amount)
-   * @param refField    Which Prisma field to search ('paystackReference')
+   * transition CONFIRMED -> IN_PROGRESS, and immediately release any materials deposit.
    */
-  private async markPaymentHeld(
-    reference: string,
-    _amount: number,
-    _refField: 'paystackReference',
-  ): Promise<void> {
+  private async markPaymentHeld(reference: string): Promise<void> {
     const payment = await this.prisma.payment.findFirst({
       where: { paystackReference: reference },
     });
@@ -518,12 +620,19 @@ export class PaymentsService {
       return;
     }
 
-    // Find the customer and artisan to create notifications
+    // Find the customer and artisan to create notifications & release deposit if applicable
     const booking = await this.prisma.booking.findUnique({
       where: { id: payment.bookingId },
       select: {
+        id: true,
         customerId: true,
+        artisanProfileId: true,
         status: true,
+        scheduledDate: true,
+        timeSlot: true,
+        depositAmount: true,
+        balanceAmount: true,
+        depositStatus: true,
         customer: { select: { email: true, firstName: true, lastName: true } },
         artisanProfile: {
           select: {
@@ -536,10 +645,20 @@ export class PaymentsService {
 
     if (!booking) return;
 
+    const now = new Date();
+    const depositAmount = toMoneyNumber(booking.depositAmount);
+    const hasDeposit = depositAmount > 0;
+    const materialProofDeadline = hasDeposit
+      ? computeMaterialProofDeadline(booking.scheduledDate, booking.timeSlot, now)
+      : null;
+
     const formattedAmount = `${payment.currency} ${payment.amount.toLocaleString('en-NG')}`;
-    const customerBody =
-      `Your payment of ${formattedAmount} ` +
-      'has been received and held securely. The artisan will begin work shortly.';
+    const formattedDeposit = `₦${depositAmount.toLocaleString('en-NG')}`;
+    const balanceAmount =
+      toMoneyNumber(booking.balanceAmount) > 0
+        ? toMoneyNumber(booking.balanceAmount)
+        : Math.max(0, Number((payment.amount - depositAmount).toFixed(2)));
+    const formattedBalance = `₦${balanceAmount.toLocaleString('en-NG')}`;
 
     const artisanUserId = booking.artisanProfile?.userId;
     const customerName = [
@@ -549,55 +668,114 @@ export class PaymentsService {
       .filter(Boolean)
       .join(' ')
       .trim();
-    const artisanBody =
-      `${customerName || 'The customer'} has paid ${formattedAmount} for your booking. ` +
-      'Funds are held securely in escrow — you can begin work now.';
 
-    // Update payment and move CONFIRMED booking -> IN_PROGRESS in a transaction
-    await this.prisma.$transaction([
-      this.prisma.payment.update({
-        where: { id: payment.id },
-        data: { status: PaymentStatus.HELD, paidAt: new Date() },
-      }),
-      ...(booking.status === BookingStatus.CONFIRMED
-        ? [
-            this.prisma.booking.update({
-              where: { id: payment.bookingId },
-              data: { status: BookingStatus.IN_PROGRESS },
-            }),
-          ]
-        : []),
-      this.prisma.notification.create({
+    const notificationType = hasDeposit
+      ? NotificationType.DEPOSIT_RELEASED
+      : NotificationType.PAYMENT_SUCCESS;
+
+    const customerTitle = hasDeposit
+      ? 'Payment secured — materials deposit released'
+      : 'Payment received';
+    const customerBody = hasDeposit
+      ? `Your payment of ${formattedAmount} is confirmed. The ${formattedDeposit} materials deposit has been released so your artisan can buy materials, while your ${formattedBalance} workmanship balance stays safely in FixConnect Escrow.`
+      : `Your payment of ${formattedAmount} has been received and held securely in escrow. Your artisan can begin work now.`;
+
+    const artisanTitle = hasDeposit
+      ? 'Payment secured — materials deposit released!'
+      : 'Customer payment received';
+    const artisanBody = hasDeposit
+      ? `${customerName || 'The customer'} has paid ${formattedAmount}. Your ${formattedDeposit} materials deposit is now in your available balance — buy the materials and upload receipt photos, while ${formattedBalance} remains safely locked in escrow until completion.`
+      : `${customerName || 'The customer'} has paid ${formattedAmount} for your booking. Funds are held securely in escrow — you can begin work now.`;
+
+    // Atomically mark payment HELD, transition CONFIRMED -> IN_PROGRESS,
+    // immediately release any materials deposit to ArtisanWalletLedger, and record notifications.
+    const transitioned = await this.prisma.$transaction(async (tx) => {
+      if (tx.payment.updateMany) {
+        const payRes = await tx.payment.updateMany({
+          where: {
+            id: payment.id,
+            status: { notIn: [PaymentStatus.HELD, PaymentStatus.RELEASED] },
+          },
+          data: { status: PaymentStatus.HELD, paidAt: now },
+        });
+        if (payRes.count === 0) {
+          return false;
+        }
+      } else {
+        await tx.payment.update({
+          where: { id: payment.id },
+          data: { status: PaymentStatus.HELD, paidAt: now },
+        });
+      }
+
+      if (booking.status === BookingStatus.CONFIRMED) {
+        await tx.booking.update({
+          where: { id: payment.bookingId },
+          data: {
+            status: BookingStatus.IN_PROGRESS,
+            ...(hasDeposit
+              ? {
+                  depositStatus: DepositStatus.RELEASED,
+                  depositReleasedAt: now,
+                  materialProofDeadline,
+                }
+              : {}),
+          },
+        });
+      }
+
+      if (hasDeposit && tx.artisanWalletLedger && booking.artisanProfileId) {
+        await tx.artisanWalletLedger.create({
+          data: {
+            artisanProfileId: booking.artisanProfileId,
+            bookingId: payment.bookingId,
+            type: WalletLedgerEntryType.DEPOSIT_RELEASE,
+            amount: depositAmount,
+            idempotencyKey: `deposit:${payment.bookingId}`,
+            note: 'Instant materials deposit released upon customer escrow payment',
+          },
+        });
+      }
+
+      await tx.notification.create({
         data: {
           userId: booking.customerId,
           bookingId: payment.bookingId,
-          type: NotificationType.PAYMENT_SUCCESS,
-          title: 'Payment received',
+          type: notificationType,
+          title: customerTitle,
           body: customerBody,
         },
-      }),
-      ...(artisanUserId
-        ? [
-            this.prisma.notification.create({
-              data: {
-                userId: artisanUserId,
-                bookingId: payment.bookingId,
-                type: NotificationType.PAYMENT_SUCCESS,
-                title: 'Customer payment received',
-                body: artisanBody,
-              },
-            }),
-          ]
-        : []),
-    ]);
+      });
+
+      if (artisanUserId) {
+        await tx.notification.create({
+          data: {
+            userId: artisanUserId,
+            bookingId: payment.bookingId,
+            type: notificationType,
+            title: artisanTitle,
+            body: artisanBody,
+          },
+        });
+      }
+
+      return true;
+    });
+
+    if (!transitioned) {
+      this.logger.log(
+        `[Webhook] Concurrent webhook already processed payment for reference '${reference}'; skipping`,
+      );
+      return;
+    }
 
     this.notificationsService
       ?.sendPushToUser(booking.customerId, {
-        title: 'Payment received',
+        title: customerTitle,
         body: customerBody,
         data: {
           bookingId: payment.bookingId,
-          type: NotificationType.PAYMENT_SUCCESS,
+          type: notificationType,
         },
       })
       .catch((err: Error) =>
@@ -607,11 +785,11 @@ export class PaymentsService {
     if (artisanUserId) {
       this.notificationsService
         ?.sendPushToUser(artisanUserId, {
-          title: 'Customer payment received',
+          title: artisanTitle,
           body: artisanBody,
           data: {
             bookingId: payment.bookingId,
-            type: NotificationType.PAYMENT_SUCCESS,
+            type: notificationType,
           },
         })
         .catch((err: Error) =>
@@ -628,7 +806,9 @@ export class PaymentsService {
       this.emailService
         ?.sendEmail({
           to: booking.customer.email,
-          subject: 'FixConnect – Payment Received',
+          subject: hasDeposit
+            ? 'FixConnect – Payment Secured & Materials Deposit Released'
+            : 'FixConnect – Payment Received',
           text: [
             greeting,
             '',
@@ -649,7 +829,9 @@ export class PaymentsService {
       this.emailService
         ?.sendEmail({
           to: artisanEmail,
-          subject: 'FixConnect – Customer Payment Received',
+          subject: hasDeposit
+            ? 'FixConnect – Payment Secured & Materials Deposit Released'
+            : 'FixConnect – Customer Payment Received',
           text: [
             greeting,
             '',
@@ -664,7 +846,8 @@ export class PaymentsService {
     }
 
     this.logger.log(
-      `[Payment] Booking ${payment.bookingId} marked HELD | amount=${payment.currency} ${payment.amount}`,
+      `[Payment] Booking ${payment.bookingId} marked IN_PROGRESS (HELD) | amount=${payment.currency} ${payment.amount}` +
+        (hasDeposit ? ` | instantDepositReleased=₦${depositAmount}` : ''),
     );
   }
 }

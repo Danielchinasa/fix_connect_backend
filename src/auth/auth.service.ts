@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -26,6 +27,27 @@ export class AuthService {
   ) {}
 
   async signup(dto: SignupDto) {
+    // Layer 4: block permanently blacklisted fraudsters from re-registering
+    if (this.prisma.fraudBlacklist) {
+      const blacklisted = await this.prisma.fraudBlacklist.findFirst({
+        where: {
+          OR: [
+            {
+              identifierType: 'EMAIL',
+              identifierValue: dto.email.trim().toLowerCase(),
+            },
+            { identifierType: 'PHONE', identifierValue: dto.phone.trim() },
+          ],
+        },
+        select: { id: true },
+      });
+      if (blacklisted) {
+        throw new ForbiddenException(
+          'This account cannot be registered due to a prior fraud violation.',
+        );
+      }
+    }
+
     const existingUser = await this.prisma.user.findFirst({
       where: {
         OR: [{ email: dto.email }, { phone: dto.phone }],

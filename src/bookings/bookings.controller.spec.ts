@@ -8,6 +8,10 @@ const mockService = {
   findAllForCustomer: jest.fn(),
   findAllForArtisanByUserId: jest.fn(),
   findOne: jest.fn(),
+  submitQuote: jest.fn(),
+  acceptQuote: jest.fn(),
+  uploadMaterialProof: jest.fn(),
+  createProtectionClaim: jest.fn(),
   updateStatus: jest.fn(),
 };
 
@@ -92,6 +96,46 @@ describe('BookingsController', () => {
       dto,
       customerPayload,
       [],
+    );
+  });
+
+  it('acceptQuote passes dto and caller to service', async () => {
+    const dto = { customerProvidesMaterials: true };
+    mockService.acceptQuote.mockResolvedValueOnce({ id: 'b1' });
+    await controller.acceptQuote('b1', dto, customerPayload);
+    expect(mockService.acceptQuote).toHaveBeenCalledWith(
+      'b1',
+      customerPayload,
+      dto,
+    );
+  });
+
+  it('uploadMaterialProof merges images and images[] fields and delegates', async () => {
+    mockService.uploadMaterialProof.mockResolvedValueOnce({ id: 'b1' });
+    await controller.uploadMaterialProof(
+      'b1',
+      { note: 'Receipt photo' },
+      artisanPayload,
+      {
+        'images[]': [{ filename: 'material-1.jpg' } as Express.Multer.File],
+      },
+    );
+    expect(mockService.uploadMaterialProof).toHaveBeenCalledWith(
+      'b1',
+      ['/uploads/bookings/materials/material-1.jpg'],
+      'Receipt photo',
+      artisanPayload,
+    );
+  });
+
+  it('createProtectionClaim delegates to service', async () => {
+    const dto = { reason: 'Artisan vanished after deposit release' };
+    mockService.createProtectionClaim.mockResolvedValueOnce({ id: 'b1' });
+    await controller.createProtectionClaim('b1', dto, customerPayload);
+    expect(mockService.createProtectionClaim).toHaveBeenCalledWith(
+      'b1',
+      dto,
+      customerPayload,
     );
   });
 });

@@ -33,6 +33,7 @@ import { ArtisansService } from './artisans.service';
 import { CreateArtisanProfileDto } from './dto/create-artisan-profile.dto';
 import { CreateWithdrawalDto } from './dto/create-withdrawal.dto';
 import { FeatureArtisanDto } from './dto/feature-artisan.dto';
+import { GetArtisansQueryDto } from './dto/get-artisans-query.dto';
 import { SetCategoriesDto } from './dto/set-categories.dto';
 import { SubmitKycDto } from './dto/submit-kyc.dto';
 import { UpdateArtisanProfileDto } from './dto/update-artisan-profile.dto';
@@ -100,12 +101,11 @@ const kycUploadConfig = createImageUploadConfig('./uploads/kyc', 'kyc');
 export class ArtisansController {
   constructor(private readonly service: ArtisansService) {}
 
-  // ─── Public reads ────────────────────────────────────────────────────────────
-  // Optional ?categoryId=xxx filters the list to artisans in that category —
-  // used when a customer taps a category tile on the home screen.
+  // ─── Public reads (paginated) ────────────────────────────────────────────────
+  // Optional ?categoryId, ?featured, ?search, ?page, ?limit query params.
   @Get()
-  findAll(@Query('categoryId') categoryId?: string) {
-    return this.service.findAll(categoryId);
+  findAll(@Query() query: GetArtisansQueryDto) {
+    return this.service.findAll(query);
   }
 
   // ─── Public: featured artisans (home screen spotlight) ─────────────────────

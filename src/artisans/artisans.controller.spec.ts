@@ -31,17 +31,28 @@ describe('ArtisansController', () => {
     expect(controller).toBeDefined();
   });
 
-  it('findAll delegates to service with optional categoryId', () => {
-    const result = [{ id: 'p1' }];
-    mockService.findAll.mockReturnValueOnce(result);
-    expect(controller.findAll('cat-1')).toBe(result);
-    expect(mockService.findAll).toHaveBeenCalledWith('cat-1');
+  it('findAll delegates to service with query dto', async () => {
+    const result = {
+      data: [{ id: 'p1' }],
+      meta: {
+        total: 1,
+        page: 1,
+        limit: 20,
+        totalPages: 1,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      },
+    };
+    const query = { categoryId: 'cat-1', page: 1, limit: 20 };
+    mockService.findAll.mockResolvedValueOnce(result);
+    await expect(controller.findAll(query)).resolves.toBe(result);
+    expect(mockService.findAll).toHaveBeenCalledWith(query);
   });
 
-  it('findAll passes undefined when no categoryId', () => {
-    mockService.findAll.mockReturnValueOnce([]);
-    controller.findAll(undefined);
-    expect(mockService.findAll).toHaveBeenCalledWith(undefined);
+  it('findAll passes empty query dto when no params provided', async () => {
+    mockService.findAll.mockResolvedValueOnce({ data: [], meta: { total: 0, page: 1, limit: 20, totalPages: 0, hasNextPage: false, hasPreviousPage: false } });
+    await controller.findAll({});
+    expect(mockService.findAll).toHaveBeenCalledWith({});
   });
 
   it('findMyProfile passes userId from JWT sub', async () => {
