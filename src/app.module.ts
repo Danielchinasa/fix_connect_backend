@@ -7,6 +7,7 @@ import { AppService } from './app.service';
 import { AuditLogInterceptor } from './audit-logs/audit-log.interceptor';
 import { AuditLogsModule } from './audit-logs/audit-logs.module';
 import { PrismaModule } from './prisma/prisma.module';
+import { StorageModule } from './storage/storage.module';
 import { UsersModule } from './users/users.module';
 import { AuthModule } from './auth/auth.module';
 import { ServiceCategoriesModule } from './service-categories/service-categories.module';
@@ -42,6 +43,7 @@ import { AdminModule } from './admin/admin.module';
       },
     ]),
     PrismaModule,
+    StorageModule,
     AuditLogsModule,
     UsersModule,
     AuthModule,

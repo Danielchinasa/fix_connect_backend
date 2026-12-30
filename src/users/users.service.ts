@@ -32,6 +32,7 @@ import {
   MAX_LIMIT,
 } from '../common/dto/pagination-query.dto';
 import { PrismaService } from '../prisma/prisma.service';
+import { StorageService } from '../storage/storage.service';
 import { DeleteAccountDto } from './dto/delete-account.dto';
 import { GetUsersQueryDto } from './dto/get-users-query.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
@@ -83,6 +84,7 @@ export class UsersService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly configService?: ConfigService,
+    @Optional() private readonly storageService?: StorageService,
   ) {}
 
   // ─── Admin: list all users (paginated) ──────────────────────────────────────
@@ -485,6 +487,15 @@ export class UsersService {
   private async removeUploadedFilesBestEffort(
     relativeUrls: string[],
   ): Promise<void> {
+    if (this.storageService) {
+      await Promise.all(
+        relativeUrls.map((url) =>
+          this.storageService!.deleteFileBestEffort(url),
+        ),
+      );
+      return;
+    }
+
     const uploadsRoot = path.resolve(process.cwd(), 'uploads');
 
     await Promise.all(

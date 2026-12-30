@@ -1,4 +1,3 @@
-import * as fs from 'fs';
 import {
   BadRequestException,
   Body,
@@ -7,6 +6,7 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Optional,
   Param,
   Patch,
   Post,
@@ -22,13 +22,15 @@ import {
   FileInterceptor,
 } from '@nestjs/platform-express';
 import { Role } from '@prisma/client';
-import { diskStorage } from 'multer';
-import { extname } from 'path';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import type { JwtPayload } from '../auth/types/jwt-payload.type';
+import {
+  createImageMemoryUploadConfig,
+  StorageService,
+} from '../storage/storage.service';
 import { ArtisansService } from './artisans.service';
 import { CreateArtisanProfileDto } from './dto/create-artisan-profile.dto';
 import { CreateWithdrawalDto } from './dto/create-withdrawal.dto';
@@ -39,59 +41,8 @@ import { SubmitKycDto } from './dto/submit-kyc.dto';
 import { UpdateArtisanProfileDto } from './dto/update-artisan-profile.dto';
 import { UpsertPayoutAccountDto } from './dto/upsert-payout-account.dto';
 
-// ─── Multer config for work sample uploads ────────────────────────────────────
-// Stored in ./uploads/work-samples/ (served as /uploads/work-samples/ by main.ts)
-// Same rules as avatar: JPEG / PNG / WebP, 5 MB max.
-function createImageUploadConfig(destination: string, prefix: string) {
-  return {
-    storage: diskStorage({
-      destination: (
-        _req: Express.Request,
-        _file: Express.Multer.File,
-        cb: (error: Error | null, destination: string) => void,
-      ) => {
-        fs.mkdirSync(destination, { recursive: true });
-        cb(null, destination);
-      },
-      filename: (
-        _req: Express.Request,
-        file: Express.Multer.File,
-        cb: (error: Error | null, filename: string) => void,
-      ) => {
-        const unique = `${Date.now()}-${Math.round(Math.random() * 1e6)}`;
-        cb(
-          null,
-          `${prefix}-${unique}${extname(file.originalname).toLowerCase()}`,
-        );
-      },
-    }),
-    fileFilter: (
-      _req: Express.Request,
-      file: Express.Multer.File,
-      cb: (error: Error | null, acceptFile: boolean) => void,
-    ) => {
-      const allowed = ['image/jpeg', 'image/png', 'image/webp'];
-      if (allowed.includes(file.mimetype)) {
-        cb(null, true);
-      } else {
-        cb(
-          new BadRequestException(
-            'Only JPEG, PNG, and WebP images are accepted',
-          ),
-          false,
-        );
-      }
-    },
-    limits: { fileSize: 5 * 1024 * 1024 },
-  };
-}
-
-const workSampleUploadConfig = createImageUploadConfig(
-  './uploads/work-samples',
-  'sample',
-);
-
-const kycUploadConfig = createImageUploadConfig('./uploads/kyc', 'kyc');
+const workSampleUploadConfig = createImageMemoryUploadConfig();
+const kycUploadConfig = createImageMemoryUploadConfig();
 
 // ─── Route ordering note ───────────────────────────────────────────────────────
 // In NestJS, literal routes must be declared BEFORE parameterised routes in the
@@ -99,7 +50,10 @@ const kycUploadConfig = createImageUploadConfig('./uploads/kyc', 'kyc');
 // Rule: specific → generic. See: GET /me before GET /:id.
 @Controller('artisans')
 export class ArtisansController {
-  constructor(private readonly service: ArtisansService) {}
+  constructor(
+    private readonly service: ArtisansService,
+    @Optional() private readonly storageService?: StorageService,
+  ) {}
 
   // ─── Public reads (paginated) ────────────────────────────────────────────────
   // Optional ?categoryId, ?featured, ?search, ?page, ?limit query params.
@@ -180,7 +134,7 @@ export class ArtisansController {
       kycUploadConfig,
     ),
   )
-  submitKyc(
+  async submitKyc(
     @CurrentUser('sub') userId: string,
     @Body() dto: SubmitKycDto,
     @UploadedFiles()
@@ -197,11 +151,29 @@ export class ArtisansController {
       );
     }
 
+    const [idPhotoUrl, selfiePhotoUrl] = this.storageService
+      ? await Promise.all([
+          this.storageService.uploadImage(idPhoto, {
+            folder: 'kyc',
+            prefix: 'kyc',
+            access: 'private',
+          }),
+          this.storageService.uploadImage(selfiePhoto, {
+            folder: 'kyc',
+            prefix: 'kyc',
+            access: 'private',
+          }),
+        ])
+      : [
+          `/uploads/kyc/${idPhoto.filename}`,
+          `/uploads/kyc/${selfiePhoto.filename}`,
+        ];
+
     return this.service.submitKyc(
       userId,
       dto.idType,
-      `/uploads/kyc/${idPhoto.filename}`,
-      `/uploads/kyc/${selfiePhoto.filename}`,
+      idPhotoUrl,
+      selfiePhotoUrl,
     );
   }
 
@@ -288,6 +260,19 @@ export class ArtisansController {
         'No image received. Send the image as multipart/form-data with field name "image".',
       );
     }
+
+    if (this.storageService) {
+      return this.storageService
+        .uploadImage(file, {
+          folder: 'work-samples',
+          prefix: 'sample',
+          access: 'public',
+        })
+        .then((imageUrl) =>
+          this.service.addWorkSample(userId, imageUrl, caption),
+        );
+    }
+
     const imageUrl = `/uploads/work-samples/${file.filename}`;
     return this.service.addWorkSample(userId, imageUrl, caption);
   }

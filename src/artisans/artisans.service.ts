@@ -33,6 +33,7 @@ import {
 import { FLUTTERWAVE_GATEWAY } from '../payments/gateways/payment-gateway.interface';
 import type { PaymentGatewayInterface } from '../payments/gateways/payment-gateway.interface';
 import { PrismaService } from '../prisma/prisma.service';
+import { StorageService } from '../storage/storage.service';
 import {
   MAX_ARTISAN_CATEGORIES,
   MIN_ARTISAN_CATEGORIES,
@@ -82,6 +83,7 @@ export class ArtisansService {
     @Optional()
     @Inject(FLUTTERWAVE_GATEWAY)
     private readonly flutterwaveGateway?: PaymentGatewayInterface,
+    @Optional() private readonly storageService?: StorageService,
   ) {}
 
   // ─── Public: list all artisans (paginated) ──────────────────────────────────
@@ -311,9 +313,12 @@ export class ArtisansService {
 
     await this.prisma.workSample.delete({ where: { id: workSampleId } });
 
-    // Best-effort: delete the file from disk after removing the DB record.
-    // imageUrl is e.g. /uploads/work-samples/sample-xxx.jpg — we resolve it
-    // relative to the project root (process.cwd()).
+    // Best-effort: remove the stored asset (Cloudinary or local disk).
+    if (this.storageService) {
+      await this.storageService.deleteFileBestEffort(sample.imageUrl);
+      return;
+    }
+
     try {
       const filePath = path.join(process.cwd(), sample.imageUrl);
       await fs.promises.unlink(filePath);

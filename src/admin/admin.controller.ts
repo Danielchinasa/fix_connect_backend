@@ -64,11 +64,13 @@ export class AdminController {
     if (type !== 'idPhoto' && type !== 'selfiePhoto') {
       throw new BadRequestException('type must be idPhoto or selfiePhoto');
     }
-    const filePath = await this.adminService.getKycFilePath(
+    const { buffer, contentType } = await this.adminService.getKycFile(
       artisanProfileId,
       type,
     );
-    return res.sendFile(filePath);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    return res.send(buffer);
   }
 
   @Patch('kyc/:artisanProfileId')

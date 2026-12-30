@@ -6,6 +6,7 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Optional,
   Patch,
   Post,
   Query,
@@ -18,62 +19,21 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { Throttle } from '@nestjs/throttler';
 import { Role } from '@prisma/client';
 import type { Response } from 'express';
-import { diskStorage } from 'multer';
-import { extname } from 'path';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import type { JwtPayload } from '../auth/types/jwt-payload.type';
+import {
+  createImageMemoryUploadConfig,
+  StorageService,
+} from '../storage/storage.service';
 import { DeleteAccountDto } from './dto/delete-account.dto';
 import { GetUsersQueryDto } from './dto/get-users-query.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { UsersService } from './users.service';
 
-// ─── Multer configuration for avatar uploads ─────────────────────────────────
-// multer is the industry-standard Node.js file upload library. NestJS wraps
-// it via FileInterceptor. The config below:
-//   • saves files to disk at ./uploads/avatars/
-//   • generates a unique filename to prevent collisions and path traversal
-//   • rejects anything that is not a JPEG, PNG or WebP image
-//   • caps file size at 5 MB
-//
-// In production you would swap diskStorage for a cloud storage engine
-// (e.g. multer-s3 for AWS S3 or @google-cloud/storage) by changing only
-// this config object — the controller stays the same.
-const avatarUploadConfig = {
-  storage: diskStorage({
-    destination: './uploads/avatars',
-    filename: (
-      _req: Express.Request,
-      file: Express.Multer.File,
-      cb: (error: Error | null, filename: string) => void,
-    ) => {
-      // e.g. "avatar-1716398400000-482910.jpg"
-      const unique = `${Date.now()}-${Math.round(Math.random() * 1e6)}`;
-      cb(null, `avatar-${unique}${extname(file.originalname).toLowerCase()}`);
-    },
-  }),
-  fileFilter: (
-    _req: Express.Request,
-    file: Express.Multer.File,
-    cb: (error: Error | null, acceptFile: boolean) => void,
-  ) => {
-    const allowed = ['image/jpeg', 'image/png', 'image/webp'];
-    if (allowed.includes(file.mimetype)) {
-      cb(null, true);
-    } else {
-      // Pass the error to multer; NestJS will translate it to a 400 response
-      cb(
-        new BadRequestException('Only JPEG, PNG, and WebP images are accepted'),
-        false,
-      );
-    }
-  },
-  limits: {
-    fileSize: 5 * 1024 * 1024, // 5 MB — reject before wasting bandwidth
-  },
-};
+const avatarUploadConfig = createImageMemoryUploadConfig();
 
 // ─── Access control summary ───────────────────────────────────────────────────
 //  GET    /users            → ADMIN only  (list all users)
@@ -85,7 +45,10 @@ const avatarUploadConfig = {
 // "me" must be declared BEFORE any ":id" route that might be added later.
 @Controller('users')
 export class UsersController {
-  constructor(private readonly usersService: UsersService) {}
+  constructor(
+    private readonly usersService: UsersService,
+    @Optional() private readonly storageService?: StorageService,
+  ) {}
 
   // ─── Admin: list all users (paginated) ──────────────────────────────────────
   @Get()
@@ -131,9 +94,16 @@ export class UsersController {
       );
     }
 
-    // Build the public URL path for the stored file.
-    // main.ts serves ./uploads as /uploads so this resolves to e.g.:
-    //   http://localhost:3000/uploads/avatars/avatar-1716398400000-482910.jpg
+    if (this.storageService) {
+      return this.storageService
+        .uploadImage(file, {
+          folder: 'avatars',
+          prefix: 'avatar',
+          access: 'public',
+        })
+        .then((avatarUrl) => this.usersService.updateAvatar(userId, avatarUrl));
+    }
+
     const avatarUrl = `/uploads/avatars/${file.filename}`;
     return this.usersService.updateAvatar(userId, avatarUrl);
   }

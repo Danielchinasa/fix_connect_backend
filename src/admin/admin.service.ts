@@ -38,6 +38,10 @@ import { EmailService } from '../email/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PaymentsService } from '../payments/payments.service';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  ResolvedPrivateFile,
+  StorageService,
+} from '../storage/storage.service';
 import { CreateAdminUserDto } from './dto/create-admin-user.dto';
 import {
   type AdminBookingGroup,
@@ -60,6 +64,7 @@ export class AdminService {
     private readonly paymentsService: PaymentsService,
     @Optional() private readonly notificationsService?: NotificationsService,
     @Optional() private readonly emailService?: EmailService,
+    @Optional() private readonly storageService?: StorageService,
   ) {}
 
   // ─── KYC Management ──────────────────────────────────────────────────────────
@@ -97,10 +102,10 @@ export class AdminService {
     });
   }
 
-  async getKycFilePath(
+  async getKycFile(
     artisanProfileId: string,
     fileType: 'idPhoto' | 'selfiePhoto',
-  ): Promise<string> {
+  ): Promise<ResolvedPrivateFile> {
     const kyc = await this.prisma.artisanKyc.findUnique({
       where: { artisanProfileId },
       select: { idPhotoUrl: true, selfiePhotoUrl: true },
@@ -113,6 +118,12 @@ export class AdminService {
 
     const rawUrl =
       fileType === 'idPhoto' ? kyc.idPhotoUrl : kyc.selfiePhotoUrl;
+
+    if (this.storageService) {
+      return this.storageService.getPrivateKycFile(rawUrl);
+    }
+
+    // Fallback if StorageService wasn't injected (e.g. isolated unit tests)
     const filename = path.basename(rawUrl);
     const kycDir = path.resolve(process.cwd(), 'uploads', 'kyc');
     const resolved = path.resolve(kycDir, filename);
@@ -121,7 +132,16 @@ export class AdminService {
       throw new NotFoundException('KYC file not found on disk');
     }
 
-    return resolved;
+    const buffer = await fs.promises.readFile(resolved);
+    const ext = path.extname(resolved).toLowerCase();
+    const contentType =
+      ext === '.png'
+        ? 'image/png'
+        : ext === '.webp'
+          ? 'image/webp'
+          : 'image/jpeg';
+
+    return { buffer, contentType };
   }
 
   async reviewKyc(artisanProfileId: string, dto: ReviewKycDto) {

@@ -1,4 +1,3 @@
-import * as fs from 'fs';
 import {
   BadRequestException,
   Body,
@@ -6,6 +5,7 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Optional,
   Param,
   Patch,
   Post,
@@ -18,13 +18,15 @@ import {
   FilesInterceptor,
 } from '@nestjs/platform-express';
 import { BookingStatus, Role } from '@prisma/client';
-import { diskStorage } from 'multer';
-import { extname } from 'path';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import type { JwtPayload } from '../auth/types/jwt-payload.type';
+import {
+  createImageMemoryUploadConfig,
+  StorageService,
+} from '../storage/storage.service';
 import { BookingsService } from './bookings.service';
 import { AcceptQuoteDto } from './dto/accept-quote.dto';
 import { CompleteBookingDto } from './dto/complete-booking.dto';
@@ -34,64 +36,9 @@ import { SubmitQuoteDto } from './dto/submit-quote.dto';
 import { UpdateBookingStatusDto } from './dto/update-booking-status.dto';
 import { UploadMaterialProofDto } from './dto/upload-material-proof.dto';
 
-function createBookingUploadConfig(destination: string, prefix: string) {
-  return {
-    storage: diskStorage({
-      destination: (
-        _req: Express.Request,
-        _file: Express.Multer.File,
-        cb: (error: Error | null, destination: string) => void,
-      ) => {
-        fs.mkdirSync(destination, { recursive: true });
-        cb(null, destination);
-      },
-      filename: (
-        _req: Express.Request,
-        file: Express.Multer.File,
-        cb: (error: Error | null, filename: string) => void,
-      ) => {
-        const unique = `${Date.now()}-${Math.round(Math.random() * 1e6)}`;
-        cb(
-          null,
-          `${prefix}-${unique}${extname(file.originalname).toLowerCase()}`,
-        );
-      },
-    }),
-    fileFilter: (
-      _req: Express.Request,
-      file: Express.Multer.File,
-      cb: (error: Error | null, acceptFile: boolean) => void,
-    ) => {
-      const allowed = ['image/jpeg', 'image/png', 'image/webp'];
-      if (allowed.includes(file.mimetype)) {
-        cb(null, true);
-      } else {
-        cb(
-          new BadRequestException(
-            'Only JPEG, PNG, and WebP images are accepted',
-          ),
-          false,
-        );
-      }
-    },
-    limits: { fileSize: 5 * 1024 * 1024 },
-  };
-}
-
-const bookingPhotoUploadConfig = createBookingUploadConfig(
-  './uploads/bookings',
-  'booking',
-);
-
-const bookingProofUploadConfig = createBookingUploadConfig(
-  './uploads/bookings/proof',
-  'proof',
-);
-
-const materialProofUploadConfig = createBookingUploadConfig(
-  './uploads/bookings/materials',
-  'material',
-);
+const bookingPhotoUploadConfig = createImageMemoryUploadConfig();
+const bookingProofUploadConfig = createImageMemoryUploadConfig();
+const materialProofUploadConfig = createImageMemoryUploadConfig();
 
 // ─── Access control summary ───────────────────────────────────────────────────
 //  POST   /bookings                      → CUSTOMER only (create a booking request)
@@ -107,19 +54,41 @@ const materialProofUploadConfig = createBookingUploadConfig(
 @Controller('bookings')
 @UseGuards(JwtAuthGuard, RolesGuard)
 export class BookingsController {
-  constructor(private readonly service: BookingsService) {}
+  constructor(
+    private readonly service: BookingsService,
+    @Optional() private readonly storageService?: StorageService,
+  ) {}
+
+  private uploadMany(
+    files: Express.Multer.File[] | undefined,
+    folder: string,
+    prefix: string,
+  ): Promise<string[]> {
+    const list = files ?? [];
+    if (list.length === 0) return Promise.resolve([]);
+    if (this.storageService) {
+      return Promise.all(
+        list.map((f) =>
+          this.storageService!.uploadImage(f, {
+            folder,
+            prefix,
+            access: 'public',
+          }),
+        ),
+      );
+    }
+    return Promise.resolve(list.map((f) => `/uploads/${folder}/${f.filename}`));
+  }
 
   @Post()
   @Roles(Role.CUSTOMER)
   @UseInterceptors(FilesInterceptor('images', 3, bookingPhotoUploadConfig))
-  create(
+  async create(
     @CurrentUser('sub') customerId: string,
     @Body() dto: CreateBookingDto,
     @UploadedFiles() files?: Express.Multer.File[],
   ) {
-    const imageUrls = (files ?? []).map(
-      (f) => `/uploads/bookings/${f.filename}`,
-    );
+    const imageUrls = await this.uploadMany(files, 'bookings', 'booking');
     return this.service.create(customerId, dto, imageUrls);
   }
 
@@ -185,7 +154,7 @@ export class BookingsController {
       materialProofUploadConfig,
     ),
   )
-  uploadMaterialProof(
+  async uploadMaterialProof(
     @Param('id') id: string,
     @Body() dto: UploadMaterialProofDto,
     @CurrentUser() user: JwtPayload,
@@ -206,8 +175,10 @@ export class BookingsController {
         'At most 3 material proof images can be uploaded at once',
       );
     }
-    const imageUrls = allFiles.map(
-      (f) => `/uploads/bookings/materials/${f.filename}`,
+    const imageUrls = await this.uploadMany(
+      allFiles,
+      'bookings/materials',
+      'material',
     );
     return this.service.uploadMaterialProof(id, imageUrls, dto.note, user);
   }
@@ -228,14 +199,16 @@ export class BookingsController {
   @Roles(Role.CUSTOMER, Role.ARTISAN, Role.ADMIN)
   @HttpCode(HttpStatus.OK)
   @UseInterceptors(FilesInterceptor('images', 3, bookingProofUploadConfig))
-  updateStatus(
+  async updateStatus(
     @Param('id') id: string,
     @Body() dto: UpdateBookingStatusDto,
     @CurrentUser() user: JwtPayload,
     @UploadedFiles() files?: Express.Multer.File[],
   ) {
-    const proofImageUrls = (files ?? []).map(
-      (f) => `/uploads/bookings/proof/${f.filename}`,
+    const proofImageUrls = await this.uploadMany(
+      files,
+      'bookings/proof',
+      'proof',
     );
     return this.service.updateStatus(id, dto, user, proofImageUrls);
   }
@@ -244,14 +217,16 @@ export class BookingsController {
   @Roles(Role.ARTISAN)
   @HttpCode(HttpStatus.OK)
   @UseInterceptors(FilesInterceptor('images', 3, bookingProofUploadConfig))
-  completeBooking(
+  async completeBooking(
     @Param('id') id: string,
     @Body() dto: CompleteBookingDto,
     @CurrentUser() user: JwtPayload,
     @UploadedFiles() files?: Express.Multer.File[],
   ) {
-    const proofImageUrls = (files ?? []).map(
-      (f) => `/uploads/bookings/proof/${f.filename}`,
+    const proofImageUrls = await this.uploadMany(
+      files,
+      'bookings/proof',
+      'proof',
     );
     return this.service.updateStatus(
       id,
