@@ -33,6 +33,10 @@ import {
 import { FLUTTERWAVE_GATEWAY } from '../payments/gateways/payment-gateway.interface';
 import type { PaymentGatewayInterface } from '../payments/gateways/payment-gateway.interface';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  MAX_ARTISAN_CATEGORIES,
+  MIN_ARTISAN_CATEGORIES,
+} from './artisans.constants';
 import { CreateArtisanProfileDto } from './dto/create-artisan-profile.dto';
 import { CreateWithdrawalDto } from './dto/create-withdrawal.dto';
 import { GetArtisansQueryDto } from './dto/get-artisans-query.dto';
@@ -102,6 +106,15 @@ export class ArtisansService {
               { specialty: { contains: search, mode: 'insensitive' } },
               { location: { contains: search, mode: 'insensitive' } },
               {
+                categories: {
+                  some: {
+                    category: {
+                      name: { contains: search, mode: 'insensitive' },
+                    },
+                  },
+                },
+              },
+              {
                 user: {
                   OR: [
                     { firstName: { contains: search, mode: 'insensitive' } },
@@ -165,6 +178,8 @@ export class ArtisansService {
   // userId comes from the verified JWT — the artisan cannot create a profile
   // for someone else. userId is @unique on ArtisanProfile, so a second POST
   // returns 409 rather than a raw DB crash.
+  // Supports optional `categoryIds` (1 to 3 services); if `specialty` is omitted,
+  // it is auto-derived from the selected service names in order.
   async create(userId: string, dto: CreateArtisanProfileDto) {
     const existing = await this.prisma.artisanProfile.findUnique({
       where: { userId },
@@ -174,20 +189,83 @@ export class ArtisansService {
       throw new ConflictException('You already have an artisan profile');
     }
 
+    const { categoryIds, specialty, ...rest } = dto;
+    let resolvedCategories: {
+      categoryIds: string[];
+      derivedSpecialty: string;
+    } | null = null;
+
+    if (categoryIds !== undefined) {
+      resolvedCategories = await this.validateAndResolveCategories(categoryIds);
+    }
+
+    const trimmedSpecialty = specialty?.trim();
+    const finalSpecialty =
+      trimmedSpecialty || resolvedCategories?.derivedSpecialty;
+
+    if (!finalSpecialty) {
+      throw new BadRequestException(
+        `Either specialty or categoryIds (${MIN_ARTISAN_CATEGORIES} to ${MAX_ARTISAN_CATEGORIES} services) must be provided`,
+      );
+    }
+
     return this.prisma.artisanProfile.create({
-      data: { ...dto, userId },
+      data: {
+        ...rest,
+        specialty: finalSpecialty,
+        userId,
+        ...(resolvedCategories
+          ? {
+              categories: {
+                create: resolvedCategories.categoryIds.map((categoryId) => ({
+                  categoryId,
+                })),
+              },
+            }
+          : {}),
+      },
       include: DETAIL_INCLUDE,
     });
   }
 
   // ─── Artisan: update own profile ─────────────────────────────────────────────
   async update(userId: string, dto: UpdateArtisanProfileDto) {
-    await this.findMyProfile(userId); // throws 404 if no profile yet
+    const profile = await this.findMyProfile(userId); // throws 404 if no profile yet
 
-    return this.prisma.artisanProfile.update({
-      where: { userId },
-      data: dto,
-      include: DETAIL_INCLUDE,
+    const { categoryIds, ...profileData } = dto;
+
+    if (categoryIds === undefined) {
+      return this.prisma.artisanProfile.update({
+        where: { userId },
+        data: profileData,
+        include: DETAIL_INCLUDE,
+      });
+    }
+
+    const resolved = await this.validateAndResolveCategories(categoryIds);
+    const updateData: Prisma.ArtisanProfileUpdateInput = {
+      ...profileData,
+      ...(profileData.specialty === undefined && resolved.derivedSpecialty
+        ? { specialty: resolved.derivedSpecialty }
+        : {}),
+    };
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.artisanCategory.deleteMany({
+        where: { artisanProfileId: profile.id },
+      });
+      await tx.artisanCategory.createMany({
+        data: resolved.categoryIds.map((categoryId) => ({
+          artisanProfileId: profile.id,
+          categoryId,
+        })),
+      });
+
+      return tx.artisanProfile.update({
+        where: { userId },
+        data: updateData,
+        include: DETAIL_INCLUDE,
+      });
     });
   }
 
@@ -328,32 +406,91 @@ export class ArtisansService {
     });
   }
 
-  async setCategories(userId: string, dto: SetCategoriesDto): Promise<void> {
-    const profile = await this.findMyProfile(userId);
+  // Validates that categoryIds has 1..3 unique, active ServiceCategory IDs
+  // and returns them in the artisan's chosen order along with a derived specialty label.
+  private async validateAndResolveCategories(categoryIds: string[]) {
+    if (!Array.isArray(categoryIds)) {
+      throw new BadRequestException('categoryIds must be an array of IDs');
+    }
+
+    const trimmedIds = categoryIds.map((id) =>
+      typeof id === 'string' ? id.trim() : '',
+    );
+
+    if (trimmedIds.some((id) => !id)) {
+      throw new BadRequestException(
+        'Service category IDs must be non-empty strings',
+      );
+    }
+
+    const uniqueIds = Array.from(new Set(trimmedIds));
+
+    if (uniqueIds.length !== trimmedIds.length) {
+      throw new BadRequestException(
+        'Duplicate service category IDs are not allowed',
+      );
+    }
+
+    if (uniqueIds.length < MIN_ARTISAN_CATEGORIES) {
+      throw new BadRequestException(
+        `An artisan must provide at least ${MIN_ARTISAN_CATEGORIES} service`,
+      );
+    }
+
+    if (uniqueIds.length > MAX_ARTISAN_CATEGORIES) {
+      throw new BadRequestException(
+        `An artisan can provide at most ${MAX_ARTISAN_CATEGORIES} services`,
+      );
+    }
 
     const validCategories = await this.prisma.serviceCategory.findMany({
-      where: { id: { in: dto.categoryIds }, isActive: true },
-      select: { id: true },
+      where: { id: { in: uniqueIds }, isActive: true },
+      select: { id: true, name: true },
     });
 
-    if (validCategories.length !== dto.categoryIds.length) {
+    if (validCategories.length !== uniqueIds.length) {
       throw new BadRequestException(
         'One or more category IDs are invalid or inactive',
       );
     }
 
-    // $transaction ensures deleteMany + createMany are atomic:
-    // if createMany fails, deleteMany is rolled back — no data loss.
+    const categoryById = new Map(validCategories.map((c) => [c.id, c]));
+    const orderedCategories = uniqueIds.map((id) => categoryById.get(id)!);
+    const derivedSpecialty = orderedCategories
+      .map((c) => c.name?.trim())
+      .filter((name): name is string => Boolean(name))
+      .join(', ');
+
+    return {
+      categoryIds: uniqueIds,
+      orderedCategories,
+      derivedSpecialty,
+    };
+  }
+
+  async setCategories(userId: string, dto: SetCategoriesDto): Promise<void> {
+    const profile = await this.findMyProfile(userId);
+    const { categoryIds, derivedSpecialty } =
+      await this.validateAndResolveCategories(dto.categoryIds);
+
+    // $transaction ensures deleteMany + createMany (+ specialty sync) are atomic:
+    // if any step fails, everything is rolled back — no data loss.
     await this.prisma.$transaction(async (tx) => {
       await tx.artisanCategory.deleteMany({
         where: { artisanProfileId: profile.id },
       });
       await tx.artisanCategory.createMany({
-        data: dto.categoryIds.map((categoryId) => ({
+        data: categoryIds.map((categoryId) => ({
           artisanProfileId: profile.id,
           categoryId,
         })),
       });
+      if (derivedSpecialty) {
+        await tx.artisanProfile.update({
+          where: { id: profile.id },
+          data: { specialty: derivedSpecialty },
+        });
+      }
     });
   }
 

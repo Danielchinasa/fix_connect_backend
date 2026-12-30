@@ -27,11 +27,22 @@ describe('ServiceCategoriesController', () => {
     expect(controller).toBeDefined();
   });
 
-  it('findAll delegates to service', () => {
-    const result = [{ id: 'cat-1', name: 'Plumbing' }];
+  it('findAll delegates query dto to service', () => {
+    const result = {
+      data: [{ id: 'cat-1', name: 'Plumbing' }],
+      meta: {
+        total: 1,
+        page: 1,
+        limit: 20,
+        totalPages: 1,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      },
+    };
+    const query = { page: 1, limit: 20, search: 'plumb' };
     mockService.findAll.mockReturnValueOnce(result);
-    expect(controller.findAll()).toBe(result);
-    expect(mockService.findAll).toHaveBeenCalledTimes(1);
+    expect(controller.findAll(query)).toBe(result);
+    expect(mockService.findAll).toHaveBeenCalledWith(query);
   });
 
   it('findOne passes the id to service', async () => {

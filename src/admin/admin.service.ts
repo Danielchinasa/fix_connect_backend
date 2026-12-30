@@ -74,6 +74,13 @@ export class AdminService {
             specialty: true,
             location: true,
             isVerified: true,
+            categories: {
+              select: {
+                category: {
+                  select: { id: true, name: true },
+                },
+              },
+            },
             user: {
               select: {
                 id: true,

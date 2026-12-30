@@ -188,6 +188,43 @@ describe('BookingsService', () => {
         NotFoundException,
       );
     });
+
+    it('allows booking any of the artisan multiple offered services', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce({
+        id: 'profile-1',
+        userId: 'user-artisan',
+        user: {
+          id: 'user-artisan',
+          email: 'artisan@test.com',
+          firstName: 'Ada',
+        },
+        categories: [{ categoryId: 'cat-hair' }, { categoryId: 'cat-nails' }],
+      });
+      prisma.booking.create.mockResolvedValueOnce(
+        makeBooking({ categoryId: 'cat-nails' }),
+      );
+
+      await expect(
+        service.create('user-customer', { ...dto, categoryId: 'cat-nails' }),
+      ).resolves.toMatchObject({ id: 'booking-1', categoryId: 'cat-nails' });
+    });
+
+    it('throws BadRequestException when artisan does not offer the selected service category', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce({
+        id: 'profile-1',
+        userId: 'user-artisan',
+        user: {
+          id: 'user-artisan',
+          email: 'artisan@test.com',
+          firstName: 'Ada',
+        },
+        categories: [{ categoryId: 'cat-hair' }, { categoryId: 'cat-nails' }],
+      });
+
+      await expect(
+        service.create('user-customer', { ...dto, categoryId: 'cat-plumbing' }),
+      ).rejects.toThrow('does not provide the selected service category');
+    });
   });
 
   // ─── findOne ────────────────────────────────────────────────────────────────
@@ -214,6 +251,13 @@ describe('BookingsService', () => {
       await expect(service.findOne('booking-1', admin)).resolves.toMatchObject({
         id: 'booking-1',
       });
+      expect(
+        prisma.booking.findUnique.mock.calls[0][0].include.artisanProfile.include
+          .user.select,
+      ).toMatchObject({ phone: true });
+      expect(
+        prisma.booking.findUnique.mock.calls[0][0].include.customer.select,
+      ).toMatchObject({ phone: true });
     });
 
     it('throws ForbiddenException for unrelated user', async () => {

@@ -16,6 +16,7 @@ import { Throttle } from '@nestjs/throttler';
 import { AuthService } from './auth.service';
 import { SignupDto } from './dto/signup.dto';
 import { LoginDto } from './dto/login.dto';
+import { GoogleAuthDto } from './dto/google-auth.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
 import { SendOtpDto } from './dto/send-otp.dto';
 import { VerifyEmailDto } from './dto/verify-email.dto';
@@ -78,6 +79,20 @@ export class AuthController {
   ) {
     const result = await this.authService.login(dto);
     if (result.refreshToken) {
+      setRefreshCookie(res, result.refreshToken);
+    }
+    return result;
+  }
+
+  @Throttle({ short: { limit: 3, ttl: 1000 }, medium: { limit: 15, ttl: 60000 } })
+  @Post('google')
+  @HttpCode(HttpStatus.OK)
+  async googleAuth(
+    @Body() dto: GoogleAuthDto,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const result = await this.authService.googleAuth(dto);
+    if (res && result.refreshToken) {
       setRefreshCookie(res, result.refreshToken);
     }
     return result;

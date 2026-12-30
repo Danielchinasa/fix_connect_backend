@@ -8,12 +8,14 @@ import {
   Param,
   Patch,
   Post,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import { Role } from '@prisma/client';
 import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
+import { PaginationQueryDto } from '../common/dto/pagination-query.dto';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 import { ServiceCategoriesService } from './service-categories.service';
@@ -28,10 +30,11 @@ import { ServiceCategoriesService } from './service-categories.service';
 export class ServiceCategoriesController {
   constructor(private readonly service: ServiceCategoriesService) {}
 
-  // ─── Public reads ──────────────────────────────────────────────────────────
+  // ─── Public reads (paginated) ──────────────────────────────────────────────
+  // Optional ?page, ?limit, ?search query params.
   @Get()
-  findAll() {
-    return this.service.findAll();
+  findAll(@Query() query: PaginationQueryDto) {
+    return this.service.findAll(query);
   }
 
   @Get(':id')

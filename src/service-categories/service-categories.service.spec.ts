@@ -18,6 +18,7 @@ describe('ServiceCategoriesService', () => {
   let prisma: {
     serviceCategory: {
       findMany: jest.Mock;
+      count: jest.Mock;
       findFirst: jest.Mock;
       findUnique: jest.Mock;
       create: jest.Mock;
@@ -29,6 +30,7 @@ describe('ServiceCategoriesService', () => {
     prisma = {
       serviceCategory: {
         findMany: jest.fn(),
+        count: jest.fn(),
         findFirst: jest.fn(),
         findUnique: jest.fn(),
         create: jest.fn(),
@@ -41,19 +43,71 @@ describe('ServiceCategoriesService', () => {
 
   // ─── findAll ────────────────────────────────────────────────────────────────
   describe('findAll', () => {
-    it('returns active categories ordered by name', async () => {
+    it('returns paginated active categories ordered by name with defaults', async () => {
       const categories = [makeCategory()];
       prisma.serviceCategory.findMany.mockResolvedValueOnce(categories);
+      prisma.serviceCategory.count.mockResolvedValueOnce(1);
 
       const result = await service.findAll();
-      expect(result).toEqual([
-        expect.objectContaining({ id: 'cat-1', name: 'Plumbing', artisanCount: 3 }),
-      ]);
+      expect(result).toEqual({
+        data: [
+          expect.objectContaining({
+            id: 'cat-1',
+            name: 'Plumbing',
+            artisanCount: 3,
+          }),
+        ],
+        meta: {
+          total: 1,
+          page: 1,
+          limit: 20,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPreviousPage: false,
+        },
+      });
       expect(prisma.serviceCategory.findMany).toHaveBeenCalledWith({
         where: { isActive: true },
-        orderBy: { name: 'asc' },
+        orderBy: [{ name: 'asc' }, { id: 'asc' }],
         include: { _count: { select: { artisans: true } } },
+        skip: 0,
+        take: 20,
       });
+    });
+
+    it('applies page, limit, and search filters', async () => {
+      prisma.serviceCategory.findMany.mockResolvedValueOnce([
+        makeCategory({ id: 'cat-2', name: 'Hair' }),
+      ]);
+      prisma.serviceCategory.count.mockResolvedValueOnce(34);
+
+      const result = await service.findAll({
+        page: 2,
+        limit: 10,
+        search: 'hair',
+      });
+
+      expect(result.meta).toEqual({
+        total: 34,
+        page: 2,
+        limit: 10,
+        totalPages: 4,
+        hasNextPage: true,
+        hasPreviousPage: true,
+      });
+      expect(prisma.serviceCategory.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            isActive: true,
+            OR: [
+              { name: { contains: 'hair', mode: 'insensitive' } },
+              { description: { contains: 'hair', mode: 'insensitive' } },
+            ],
+          },
+          skip: 10,
+          take: 10,
+        }),
+      );
     });
   });
 

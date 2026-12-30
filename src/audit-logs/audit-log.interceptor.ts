@@ -48,6 +48,9 @@ function resolveSemanticAction(
   if (normalizedPath === '/auth/login') {
     return { action: 'AUTH.LOGIN', entityType: 'Auth', entityId: null };
   }
+  if (normalizedPath === '/auth/google') {
+    return { action: 'AUTH.GOOGLE_LOGIN', entityType: 'Auth', entityId: null };
+  }
   if (normalizedPath === '/auth/signup') {
     return { action: 'AUTH.SIGNUP', entityType: 'User', entityId: null };
   }
@@ -62,6 +65,13 @@ function resolveSemanticAction(
   }
   if (normalizedPath === '/auth/otp/verify-email') {
     return { action: 'AUTH.EMAIL_VERIFIED', entityType: 'User', entityId: null };
+  }
+  if (normalizedPath === '/users/me' && method === 'DELETE') {
+    return {
+      action: `${actorRole ?? 'USER'}.ACCOUNT_DELETED`,
+      entityType: 'User',
+      entityId: null,
+    };
   }
 
   // Admin operations

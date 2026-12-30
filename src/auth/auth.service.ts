@@ -2,22 +2,57 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  InternalServerErrorException,
+  Logger,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcrypt';
+import { OAuth2Client, TokenPayload } from 'google-auth-library';
+import { Prisma, Role } from '@prisma/client';
+import {
+  GOOGLE_PHONE_PREFIX,
+  hasUsablePassword,
+  maskPlaceholderPhone,
+  OAUTH_ONLY_PASSWORD_HASH,
+} from '../common/utils/auth.util';
 import { PrismaService } from '../prisma/prisma.service';
+import { GoogleAuthDto } from './dto/google-auth.dto';
 import { LoginDto } from './dto/login.dto';
 import { SignupDto } from './dto/signup.dto';
 import { JwtPayload } from './types/jwt-payload.type';
-import { Role } from '@prisma/client';
 import { OtpService } from './otp.service';
 import { OTP_PURPOSE } from './types/otp-purpose.type';
 import { EmailService } from '../email/email.service';
 
+const ARTISAN_PROFILE_SELECT = {
+  id: true,
+  specialty: true,
+  startingPrice: true,
+  location: true,
+  isVerified: true,
+  isOnline: true,
+  completedJobs: true,
+  rating: true,
+  responseTime: true,
+  weeklySchedule: true,
+  createdAt: true,
+  updatedAt: true,
+  categories: {
+    include: {
+      category: {
+        select: { id: true, name: true, iconSvg: true },
+      },
+    },
+  },
+} as const;
+
 @Injectable()
 export class AuthService {
+  private readonly logger = new Logger(AuthService.name);
+  private readonly googleClient = new OAuth2Client();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
@@ -94,7 +129,7 @@ export class AuthService {
       where: { email: dto.email },
     });
 
-    if (!user || !user.isActive) {
+    if (!user || !user.isActive || !hasUsablePassword(user.passwordHash)) {
       throw new UnauthorizedException('Invalid credentials');
     }
 
@@ -134,6 +169,188 @@ export class AuthService {
     };
   }
 
+  async googleAuth(dto: GoogleAuthDto) {
+    const rawClientIds =
+      this.configService.get<string>('GOOGLE_CLIENT_IDS') ?? '';
+    const clientIds = rawClientIds
+      .split(',')
+      .map((id) => id.trim())
+      .filter(Boolean);
+
+    if (clientIds.length === 0) {
+      this.logger.error('GOOGLE_CLIENT_IDS is not configured');
+      throw new InternalServerErrorException(
+        'Google Sign-In is not configured on the server',
+      );
+    }
+
+    const payload = await this.verifyGoogleIdToken(dto.idToken, clientIds);
+    if (!payload?.sub || !payload.email) {
+      throw new UnauthorizedException('Invalid Google ID token');
+    }
+
+    if (!payload.email_verified) {
+      throw new UnauthorizedException(
+        'Google account email address is not verified',
+      );
+    }
+
+    const email = payload.email.trim().toLowerCase();
+
+    // Block permanently blacklisted fraudsters from signing in or re-registering
+    if (this.prisma.fraudBlacklist) {
+      const blacklisted = await this.prisma.fraudBlacklist.findFirst({
+        where: {
+          identifierType: 'EMAIL',
+          identifierValue: email,
+        },
+        select: { id: true },
+      });
+      if (blacklisted) {
+        throw new ForbiddenException(
+          'This account cannot be accessed due to a prior fraud violation.',
+        );
+      }
+    }
+
+    const requestedRole = (dto.role as Role | undefined) ?? undefined;
+
+    let user = await this.prisma.user.findFirst({
+      where: { email: { equals: email, mode: 'insensitive' } },
+      include: { artisanProfile: { select: ARTISAN_PROFILE_SELECT } },
+    });
+
+    let isNewUser = false;
+
+    if (user) {
+      if (!user.isActive) {
+        throw new UnauthorizedException('This account has been deactivated');
+      }
+
+      if (user.role === Role.ADMIN) {
+        throw new ForbiddenException(
+          'Admin accounts cannot sign in with Google on this app',
+        );
+      }
+
+      if (requestedRole && user.role !== requestedRole) {
+        const registeredAs =
+          user.role === Role.ARTISAN ? 'an artisan' : 'a customer';
+        throw new ForbiddenException(
+          `This email is already registered as ${registeredAs} account. Please sign in on the matching app or use a different email.`,
+        );
+      }
+
+      // Google has cryptographically verified the email; mark verified and backfill avatar if empty
+      const needsVerify = !user.isVerified;
+      const needsAvatar = !user.avatarUrl && Boolean(payload.picture);
+      if (needsVerify || needsAvatar) {
+        user = await this.prisma.user.update({
+          where: { id: user.id },
+          data: {
+            ...(needsVerify ? { isVerified: true } : {}),
+            ...(needsAvatar ? { avatarUrl: payload.picture } : {}),
+          },
+          include: { artisanProfile: { select: ARTISAN_PROFILE_SELECT } },
+        });
+      }
+    } else {
+      const { firstName, lastName } = this.extractGoogleNames(payload, email);
+      const role = requestedRole ?? Role.CUSTOMER;
+
+      try {
+        user = await this.prisma.user.create({
+          data: {
+            email,
+            // Unique sentinel satisfies User.phone @unique without blocking re-use or requiring a schema migration.
+            // Masked as '' in API responses via toSafeUser().
+            phone: `${GOOGLE_PHONE_PREFIX}${payload.sub}`,
+            passwordHash: OAUTH_ONLY_PASSWORD_HASH,
+            firstName,
+            lastName,
+            avatarUrl: payload.picture ?? null,
+            role,
+            isVerified: true,
+            isActive: true,
+          },
+          include: { artisanProfile: { select: ARTISAN_PROFILE_SELECT } },
+        });
+        isNewUser = true;
+      } catch (err) {
+        if (
+          err instanceof Prisma.PrismaClientKnownRequestError &&
+          err.code === 'P2002'
+        ) {
+          // Concurrent double-tap: load the freshly created account
+          const existing = await this.prisma.user.findFirst({
+            where: { email: { equals: email, mode: 'insensitive' } },
+            include: { artisanProfile: { select: ARTISAN_PROFILE_SELECT } },
+          });
+          if (!existing || !existing.isActive) {
+            throw new UnauthorizedException('Unable to complete Google Sign-In');
+          }
+          user = existing;
+          isNewUser = false;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    const tokens = await this.generateTokens(user.id, user.email, user.role);
+    await this.replaceRefreshToken(user.id, tokens.refreshToken);
+
+    return {
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      isNewUser,
+      user: this.toSafeUser(user),
+    };
+  }
+
+  private async verifyGoogleIdToken(
+    idToken: string,
+    audiences: string[],
+  ): Promise<TokenPayload | undefined> {
+    try {
+      const ticket = await this.googleClient.verifyIdToken({
+        idToken,
+        audience: audiences,
+      });
+      return ticket.getPayload();
+    } catch (err) {
+      this.logger.warn(
+        `Google ID token verification failed: ${err instanceof Error ? err.message : 'unknown error'}`,
+      );
+      throw new UnauthorizedException('Invalid or expired Google ID token');
+    }
+  }
+
+  private extractGoogleNames(
+    payload: TokenPayload,
+    email: string,
+  ): { firstName: string; lastName: string } {
+    const given = payload.given_name?.trim();
+    const family = payload.family_name?.trim();
+
+    if (given && family) {
+      return { firstName: given, lastName: family };
+    }
+
+    const fullName = payload.name?.trim();
+    if (fullName) {
+      const parts = fullName.split(/\s+/).filter(Boolean);
+      const firstName = given || parts[0] || email.split('@')[0] || 'User';
+      const lastName = family || parts.slice(1).join(' ') || 'User';
+      return { firstName, lastName };
+    }
+
+    return {
+      firstName: given || email.split('@')[0] || 'User',
+      lastName: family || 'User',
+    };
+  }
+
   async refresh(refreshToken: string) {
     const refreshSecret = this.configService.get<string>('JWT_REFRESH_SECRET');
     if (!refreshSecret) {
@@ -151,10 +368,11 @@ export class AuthService {
 
     const savedToken = await this.prisma.refreshToken.findFirst({
       where: { userId: payload.sub },
+      include: { user: { select: { isActive: true } } },
       orderBy: { createdAt: 'desc' },
     });
 
-    if (!savedToken) {
+    if (!savedToken || savedToken.user?.isActive === false) {
       throw new UnauthorizedException('Refresh token not found');
     }
 
@@ -202,25 +420,12 @@ export class AuthService {
       where: { id: userId },
       include: {
         artisanProfile: {
-          select: {
-            id: true,
-            specialty: true,
-            startingPrice: true,
-            location: true,
-            isVerified: true,
-            isOnline: true,
-            completedJobs: true,
-            rating: true,
-            responseTime: true,
-            weeklySchedule: true,
-            createdAt: true,
-            updatedAt: true,
-          },
+          select: ARTISAN_PROFILE_SELECT,
         },
       },
     });
 
-    if (!user) {
+    if (!user || !user.isActive) {
       throw new UnauthorizedException('User not found');
     }
 
@@ -371,6 +576,7 @@ export class AuthService {
     id: string;
     email: string;
     phone: string;
+    passwordHash?: string | null;
     firstName: string;
     lastName: string;
     avatarUrl?: string | null;
@@ -396,18 +602,28 @@ export class AuthService {
       weeklySchedule: unknown;
       createdAt: Date;
       updatedAt: Date;
+      categories?: Array<{
+        artisanProfileId: string;
+        categoryId: string;
+        category: {
+          id: string;
+          name: string;
+          iconSvg: string | null;
+        };
+      }>;
     } | null;
   }) {
     return {
       id: user.id,
       email: user.email,
-      phone: user.phone,
+      phone: maskPlaceholderPhone(user.phone),
       firstName: user.firstName,
       lastName: user.lastName,
       avatarUrl: user.avatarUrl ?? null,
       role: user.role,
       isVerified: user.isVerified,
       isActive: user.isActive,
+      hasPassword: hasUsablePassword(user.passwordHash),
       bio: user.bio ?? null,
       dateOfBirth: user.dateOfBirth ?? null,
       gender: user.gender ?? null,

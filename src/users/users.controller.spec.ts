@@ -12,6 +12,7 @@ describe('UsersController', () => {
     updateMe: jest.Mock;
     updateAvatar: jest.Mock;
     getMyStats: jest.Mock;
+    deleteAccount: jest.Mock;
   };
 
   beforeEach(async () => {
@@ -20,6 +21,7 @@ describe('UsersController', () => {
       updateMe: jest.fn(),
       updateAvatar: jest.fn(),
       getMyStats: jest.fn(),
+      deleteAccount: jest.fn(),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -94,6 +96,22 @@ describe('UsersController', () => {
     // toThrow (not rejects) — there is no Promise to reject here.
     expect(() => controller.uploadAvatar('user-1', undefined as any)).toThrow(
       BadRequestException,
+    );
+  });
+
+  it('deleteAccount delegates userId and dto to service and clears refresh cookie', async () => {
+    const dto = { password: 'Password123!', reason: 'No longer needed' };
+    const response = { message: 'Account deleted successfully.' };
+    const res = { clearCookie: jest.fn() } as any;
+    usersService.deleteAccount.mockResolvedValueOnce(response);
+
+    await expect(
+      controller.deleteAccount('user-1', dto, res),
+    ).resolves.toEqual(response);
+    expect(usersService.deleteAccount).toHaveBeenCalledWith('user-1', dto);
+    expect(res.clearCookie).toHaveBeenCalledWith(
+      'fixconnect_rt',
+      expect.objectContaining({ httpOnly: true, path: '/api/v1/auth' }),
     );
   });
 });

@@ -4,12 +4,17 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import {
   BookingStatus,
   KycStatus,
   ProtectionClaimStatus,
 } from '@prisma/client';
 import { ArtisansService } from './artisans.service';
+import { CreateArtisanProfileDto } from './dto/create-artisan-profile.dto';
+import { SetCategoriesDto } from './dto/set-categories.dto';
+import { UpdateArtisanProfileDto } from './dto/update-artisan-profile.dto';
 import { PrismaService } from '../prisma/prisma.service';
 
 const makeProfile = (overrides = {}) => ({
@@ -147,10 +152,17 @@ describe('ArtisansService', () => {
             kyc: { status: KycStatus.VERIFIED },
             user: { isActive: true, isVerified: true },
           }),
+          include: expect.objectContaining({
+            user: { select: { firstName: true, lastName: true, avatarUrl: true } },
+          }),
           skip: 0,
           take: 20,
         }),
       );
+      const selectKeys = Object.keys(
+        prisma.artisanProfile.findMany.mock.calls[0][0].include.user.select,
+      );
+      expect(selectKeys).not.toContain('phone');
     });
 
     it('passes categoryId and pagination options when provided', async () => {
@@ -177,17 +189,46 @@ describe('ArtisansService', () => {
         }),
       );
     });
+
+    it('matches search queries against artisan service category names', async () => {
+      prisma.artisanProfile.findMany.mockResolvedValueOnce([]);
+      prisma.artisanProfile.count.mockResolvedValueOnce(0);
+
+      await service.findAll({ search: 'Nail Tech' });
+
+      expect(prisma.artisanProfile.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            OR: expect.arrayContaining([
+              {
+                categories: {
+                  some: {
+                    category: {
+                      name: { contains: 'Nail Tech', mode: 'insensitive' },
+                    },
+                  },
+                },
+              },
+            ]),
+          }),
+        }),
+      );
+    });
   });
 
   // ─── findOne ────────────────────────────────────────────────────────────────
   describe('findOne', () => {
-    it('returns profile when found and KYC verified', async () => {
+    it('returns profile when found and KYC verified without exposing user.phone', async () => {
       prisma.artisanProfile.findUnique.mockResolvedValueOnce(
         makeProfile({ isVerified: true, kyc: { status: KycStatus.VERIFIED } }),
       );
       await expect(service.findOne('profile-1')).resolves.toMatchObject({
         id: 'profile-1',
       });
+      const selectKeys = Object.keys(
+        prisma.artisanProfile.findUnique.mock.calls[0][0].include.user.select,
+      );
+      expect(selectKeys).not.toContain('phone');
     });
 
     it('throws NotFoundException when artisan is not verified', async () => {
@@ -250,6 +291,81 @@ describe('ArtisansService', () => {
         }),
       ).rejects.toBeInstanceOf(ConflictException);
     });
+
+    it('creates a profile with multiple services (up to 3) and derives specialty when omitted', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(null);
+      prisma.serviceCategory.findMany.mockResolvedValueOnce([
+        { id: 'cat-nails', name: 'Nail Tech' },
+        { id: 'cat-hair', name: 'Hair Stylist' },
+      ]);
+      const created = makeProfile({ specialty: 'Hair Stylist, Nail Tech' });
+      prisma.artisanProfile.create.mockResolvedValueOnce(created);
+
+      await expect(
+        service.create('user-1', {
+          categoryIds: ['cat-hair', 'cat-nails'],
+          location: 'Lagos',
+        }),
+      ).resolves.toBe(created);
+
+      expect(prisma.artisanProfile.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            userId: 'user-1',
+            specialty: 'Hair Stylist, Nail Tech',
+            location: 'Lagos',
+            categories: {
+              create: [{ categoryId: 'cat-hair' }, { categoryId: 'cat-nails' }],
+            },
+          }),
+        }),
+      );
+    });
+
+    it('preserves explicit specialty when both specialty and categoryIds are provided', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(null);
+      prisma.serviceCategory.findMany.mockResolvedValueOnce([
+        { id: 'cat-hair', name: 'Hair' },
+        { id: 'cat-nails', name: 'Nails' },
+      ]);
+      const created = makeProfile({ specialty: 'Hair Stylist & Nail Tech' });
+      prisma.artisanProfile.create.mockResolvedValueOnce(created);
+
+      await service.create('user-1', {
+        specialty: 'Hair Stylist & Nail Tech',
+        categoryIds: ['cat-hair', 'cat-nails'],
+        location: 'Lagos',
+      });
+
+      expect(prisma.artisanProfile.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            specialty: 'Hair Stylist & Nail Tech',
+          }),
+        }),
+      );
+    });
+
+    it('rejects create when more than 3 categories are provided', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(null);
+
+      await expect(
+        service.create('user-1', {
+          categoryIds: ['cat-1', 'cat-2', 'cat-3', 'cat-4'],
+          location: 'Lagos',
+        }),
+      ).rejects.toThrow('at most 3 services');
+    });
+
+    it('rejects create when neither specialty nor categoryIds is provided', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(null);
+
+      await expect(
+        service.create('user-1', {
+          location: 'Lagos',
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    });
   });
 
   // ─── update ─────────────────────────────────────────────────────────────────
@@ -264,6 +380,54 @@ describe('ArtisansService', () => {
       ).resolves.toBe(updated);
     });
 
+    it('updates profile and replaces up to 3 categories atomically', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(makeProfile());
+      prisma.serviceCategory.findMany.mockResolvedValueOnce([
+        { id: 'cat-1', name: 'Hair Stylist' },
+        { id: 'cat-2', name: 'Nail Tech' },
+        { id: 'cat-3', name: 'Makeup' },
+      ]);
+      prisma.artisanCategory.deleteMany.mockResolvedValueOnce({});
+      prisma.artisanCategory.createMany.mockResolvedValueOnce({ count: 3 });
+      const updated = makeProfile({
+        specialty: 'Hair Stylist, Nail Tech, Makeup',
+      });
+      prisma.artisanProfile.update.mockResolvedValueOnce(updated);
+
+      await expect(
+        service.update('user-1', {
+          categoryIds: ['cat-1', 'cat-2', 'cat-3'],
+        }),
+      ).resolves.toBe(updated);
+
+      expect(prisma.artisanCategory.deleteMany).toHaveBeenCalledWith({
+        where: { artisanProfileId: 'profile-1' },
+      });
+      expect(prisma.artisanCategory.createMany).toHaveBeenCalledWith({
+        data: [
+          { artisanProfileId: 'profile-1', categoryId: 'cat-1' },
+          { artisanProfileId: 'profile-1', categoryId: 'cat-2' },
+          { artisanProfileId: 'profile-1', categoryId: 'cat-3' },
+        ],
+      });
+      expect(prisma.artisanProfile.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { userId: 'user-1' },
+          data: { specialty: 'Hair Stylist, Nail Tech, Makeup' },
+        }),
+      );
+    });
+
+    it('rejects update when more than 3 categories are provided', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(makeProfile());
+
+      await expect(
+        service.update('user-1', {
+          categoryIds: ['cat-1', 'cat-2', 'cat-3', 'cat-4'],
+        }),
+      ).rejects.toThrow('at most 3 services');
+    });
+
     it('throws NotFoundException when user has no profile', async () => {
       prisma.artisanProfile.findUnique.mockResolvedValueOnce(null);
       await expect(
@@ -274,14 +438,15 @@ describe('ArtisansService', () => {
 
   // ─── setCategories ──────────────────────────────────────────────────────────
   describe('setCategories', () => {
-    it('replaces categories atomically', async () => {
+    it('replaces categories atomically and syncs specialty', async () => {
       prisma.artisanProfile.findUnique.mockResolvedValueOnce(makeProfile());
       prisma.serviceCategory.findMany.mockResolvedValueOnce([
-        { id: 'cat-1' },
-        { id: 'cat-2' },
+        { id: 'cat-2', name: 'Nail Tech' },
+        { id: 'cat-1', name: 'Hair Stylist' },
       ]);
       prisma.artisanCategory.deleteMany.mockResolvedValueOnce({});
       prisma.artisanCategory.createMany.mockResolvedValueOnce({ count: 2 });
+      prisma.artisanProfile.update.mockResolvedValueOnce(makeProfile());
 
       await expect(
         service.setCategories('user-1', { categoryIds: ['cat-1', 'cat-2'] }),
@@ -296,18 +461,137 @@ describe('ArtisansService', () => {
           { artisanProfileId: 'profile-1', categoryId: 'cat-2' },
         ],
       });
+      expect(prisma.artisanProfile.update).toHaveBeenCalledWith({
+        where: { id: 'profile-1' },
+        data: { specialty: 'Hair Stylist, Nail Tech' },
+      });
+    });
+
+    it('allows selecting up to 3 categories', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(makeProfile());
+      prisma.serviceCategory.findMany.mockResolvedValueOnce([
+        { id: 'cat-1', name: 'Hair Stylist' },
+        { id: 'cat-2', name: 'Nail Tech' },
+        { id: 'cat-3', name: 'Makeup' },
+      ]);
+      prisma.artisanCategory.deleteMany.mockResolvedValueOnce({});
+      prisma.artisanCategory.createMany.mockResolvedValueOnce({ count: 3 });
+      prisma.artisanProfile.update.mockResolvedValueOnce(makeProfile());
+
+      await expect(
+        service.setCategories('user-1', {
+          categoryIds: ['cat-1', 'cat-2', 'cat-3'],
+        }),
+      ).resolves.toBeUndefined();
+    });
+
+    it('throws BadRequestException when more than 3 categories are selected', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(makeProfile());
+
+      await expect(
+        service.setCategories('user-1', {
+          categoryIds: ['cat-1', 'cat-2', 'cat-3', 'cat-4'],
+        }),
+      ).rejects.toThrow('at most 3 services');
+      expect(prisma.serviceCategory.findMany).not.toHaveBeenCalled();
+    });
+
+    it('throws BadRequestException when duplicate category IDs are provided', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(makeProfile());
+
+      await expect(
+        service.setCategories('user-1', {
+          categoryIds: ['cat-1', 'cat-1'],
+        }),
+      ).rejects.toThrow('Duplicate service category IDs are not allowed');
+      expect(prisma.serviceCategory.findMany).not.toHaveBeenCalled();
+    });
+
+    it('throws BadRequestException when categoryIds is empty', async () => {
+      prisma.artisanProfile.findUnique.mockResolvedValueOnce(makeProfile());
+
+      await expect(
+        service.setCategories('user-1', { categoryIds: [] }),
+      ).rejects.toThrow('at least 1 service');
     });
 
     it('throws BadRequestException when a category ID is invalid', async () => {
       prisma.artisanProfile.findUnique.mockResolvedValueOnce(makeProfile());
       // Only 1 of 2 IDs found — one is invalid
-      prisma.serviceCategory.findMany.mockResolvedValueOnce([{ id: 'cat-1' }]);
+      prisma.serviceCategory.findMany.mockResolvedValueOnce([
+        { id: 'cat-1', name: 'Hair Stylist' },
+      ]);
 
       await expect(
         service.setCategories('user-1', {
           categoryIds: ['cat-1', 'invalid-id'],
         }),
       ).rejects.toBeInstanceOf(BadRequestException);
+    });
+  });
+
+  // ─── DTO validation (max 3 services) ────────────────────────────────────────
+  describe('category DTO validation', () => {
+    it('validates SetCategoriesDto allows 1 to 3 unique categories and rejects 0, 4, or duplicates', async () => {
+      const validTwo = plainToInstance(SetCategoriesDto, {
+        categoryIds: ['cat-hair', 'cat-nails'],
+      });
+      expect(await validate(validTwo)).toHaveLength(0);
+
+      const validThree = plainToInstance(SetCategoriesDto, {
+        categoryIds: ['cat-1', 'cat-2', 'cat-3'],
+      });
+      expect(await validate(validThree)).toHaveLength(0);
+
+      const tooFew = plainToInstance(SetCategoriesDto, { categoryIds: [] });
+      expect((await validate(tooFew)).length).toBeGreaterThan(0);
+
+      const tooMany = plainToInstance(SetCategoriesDto, {
+        categoryIds: ['cat-1', 'cat-2', 'cat-3', 'cat-4'],
+      });
+      expect((await validate(tooMany)).length).toBeGreaterThan(0);
+
+      const duplicates = plainToInstance(SetCategoriesDto, {
+        categoryIds: ['cat-1', 'cat-1'],
+      });
+      expect((await validate(duplicates)).length).toBeGreaterThan(0);
+    });
+
+    it('validates CreateArtisanProfileDto accepts categoryIds without specialty and enforces max 3', async () => {
+      const withCategoriesOnly = plainToInstance(CreateArtisanProfileDto, {
+        categoryIds: ['cat-hair', 'cat-nails'],
+        location: 'Lagos',
+      });
+      expect(await validate(withCategoriesOnly)).toHaveLength(0);
+
+      const withSpecialtyOnly = plainToInstance(CreateArtisanProfileDto, {
+        specialty: 'Plumbing',
+        location: 'Lagos',
+      });
+      expect(await validate(withSpecialtyOnly)).toHaveLength(0);
+
+      const withNeither = plainToInstance(CreateArtisanProfileDto, {
+        location: 'Lagos',
+      });
+      expect((await validate(withNeither)).length).toBeGreaterThan(0);
+
+      const withFourCategories = plainToInstance(CreateArtisanProfileDto, {
+        categoryIds: ['c1', 'c2', 'c3', 'c4'],
+        location: 'Lagos',
+      });
+      expect((await validate(withFourCategories)).length).toBeGreaterThan(0);
+    });
+
+    it('validates UpdateArtisanProfileDto allows up to 3 categories and rejects 4', async () => {
+      const valid = plainToInstance(UpdateArtisanProfileDto, {
+        categoryIds: ['cat-hair', 'cat-nails', 'cat-makeup'],
+      });
+      expect(await validate(valid)).toHaveLength(0);
+
+      const invalid = plainToInstance(UpdateArtisanProfileDto, {
+        categoryIds: ['c1', 'c2', 'c3', 'c4'],
+      });
+      expect((await validate(invalid)).length).toBeGreaterThan(0);
     });
   });
 

@@ -2,16 +2,22 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
+  HttpCode,
+  HttpStatus,
   Patch,
   Post,
   Query,
+  Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { Throttle } from '@nestjs/throttler';
 import { Role } from '@prisma/client';
+import type { Response } from 'express';
 import { diskStorage } from 'multer';
 import { extname } from 'path';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -19,6 +25,7 @@ import { Roles } from '../auth/decorators/roles.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import type { JwtPayload } from '../auth/types/jwt-payload.type';
+import { DeleteAccountDto } from './dto/delete-account.dto';
 import { GetUsersQueryDto } from './dto/get-users-query.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { UsersService } from './users.service';
@@ -69,10 +76,11 @@ const avatarUploadConfig = {
 };
 
 // ─── Access control summary ───────────────────────────────────────────────────
-//  GET   /users            → ADMIN only  (list all users)
-//  PATCH /users/me         → any auth'd user  (edit own profile)
-//  GET   /users/me/stats   → any auth'd user  (own booking/review counts)
-//  POST  /users/me/avatar  → any auth'd user  (upload profile photo)
+//  GET    /users            → ADMIN only  (list all users)
+//  PATCH  /users/me         → any auth'd user  (edit own profile)
+//  DELETE /users/me         → any auth'd user  (permanently delete own account)
+//  GET    /users/me/stats   → any auth'd user  (own booking/review counts)
+//  POST   /users/me/avatar  → any auth'd user  (upload profile photo)
 //
 // "me" must be declared BEFORE any ":id" route that might be added later.
 @Controller('users')
@@ -128,5 +136,29 @@ export class UsersController {
     //   http://localhost:3000/uploads/avatars/avatar-1716398400000-482910.jpg
     const avatarUrl = `/uploads/avatars/${file.filename}`;
     return this.usersService.updateAvatar(userId, avatarUrl);
+  }
+
+  // ─── Self: permanently delete account (App Store / Google Play compliance) ──
+  // Rate-limited because it verifies the user's current password.
+  @Throttle({ short: { limit: 2, ttl: 5000 }, medium: { limit: 5, ttl: 60000 } })
+  @Delete('me')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async deleteAccount(
+    @CurrentUser('sub') userId: string,
+    @Body() dto: DeleteAccountDto,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const result = await this.usersService.deleteAccount(userId, dto);
+    if (res) {
+      const isProd = process.env.NODE_ENV === 'production';
+      res.clearCookie('fixconnect_rt', {
+        httpOnly: true,
+        secure: isProd,
+        sameSite: isProd ? 'strict' : 'lax',
+        path: '/api/v1/auth',
+      });
+    }
+    return result;
   }
 }

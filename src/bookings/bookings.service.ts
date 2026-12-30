@@ -46,7 +46,19 @@ const BOOKING_INCLUDE = {
   },
   artisanProfile: {
     include: {
-      user: { select: { firstName: true, lastName: true, avatarUrl: true } },
+      user: {
+        select: {
+          firstName: true,
+          lastName: true,
+          avatarUrl: true,
+          phone: true,
+        },
+      },
+      categories: {
+        include: {
+          category: { select: { id: true, name: true, iconSvg: true } },
+        },
+      },
     },
   },
   category: { select: { id: true, name: true, iconSvg: true } },
@@ -138,11 +150,22 @@ export class BookingsService implements OnModuleInit, OnModuleDestroy {
       where: { id: dto.artisanProfileId },
       include: {
         user: { select: { id: true, email: true, firstName: true } },
+        categories: { select: { categoryId: true } },
       },
     });
     if (!artisan) {
       throw new NotFoundException(
         `Artisan profile '${dto.artisanProfileId}' not found`,
+      );
+    }
+
+    if (
+      Array.isArray(artisan.categories) &&
+      artisan.categories.length > 0 &&
+      !artisan.categories.some((c) => c.categoryId === dto.categoryId)
+    ) {
+      throw new BadRequestException(
+        'This artisan does not provide the selected service category',
       );
     }
 

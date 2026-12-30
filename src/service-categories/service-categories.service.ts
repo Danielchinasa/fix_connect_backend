@@ -3,6 +3,14 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import {
+  buildPaginatedResponse,
+  DEFAULT_LIMIT,
+  DEFAULT_PAGE,
+  MAX_LIMIT,
+  PaginationQueryDto,
+} from '../common/dto/pagination-query.dto';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
@@ -15,19 +23,44 @@ import { UpdateCategoryDto } from './dto/update-category.dto';
 export class ServiceCategoriesService {
   constructor(private readonly prisma: PrismaService) {}
 
-  // ─── List all active categories ─────────────────────────────────────────────
+  // ─── List active categories (paginated) ─────────────────────────────────────
   // Public — no authentication required.
-  // Returns categories ordered alphabetically so the mobile home screen is stable.
-  async findAll() {
-    const categories = await this.prisma.serviceCategory.findMany({
-      where: { isActive: true },
-      orderBy: { name: 'asc' },
-      include: { _count: { select: { artisans: true } } },
-    });
-    return categories.map(({ _count, ...cat }) => ({
+  // Supports ?page, ?limit, and ?search query params, ordered alphabetically.
+  async findAll(query: PaginationQueryDto = {}) {
+    const page = Math.max(1, query.page ?? DEFAULT_PAGE);
+    const limit = Math.min(MAX_LIMIT, Math.max(1, query.limit ?? DEFAULT_LIMIT));
+    const skip = (page - 1) * limit;
+    const search = query.search?.trim();
+
+    const where: Prisma.ServiceCategoryWhereInput = {
+      isActive: true,
+      ...(search
+        ? {
+            OR: [
+              { name: { contains: search, mode: 'insensitive' } },
+              { description: { contains: search, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
+    };
+
+    const [categories, total] = await Promise.all([
+      this.prisma.serviceCategory.findMany({
+        where,
+        orderBy: [{ name: 'asc' }, { id: 'asc' }],
+        include: { _count: { select: { artisans: true } } },
+        skip,
+        take: limit,
+      }),
+      this.prisma.serviceCategory.count({ where }),
+    ]);
+
+    const data = categories.map(({ _count, ...cat }) => ({
       ...cat,
       artisanCount: _count.artisans,
     }));
+
+    return buildPaginatedResponse(data, total, page, limit);
   }
 
   // ─── Get a single active category by ID ─────────────────────────────────────

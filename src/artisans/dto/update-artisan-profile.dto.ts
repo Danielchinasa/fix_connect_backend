@@ -1,5 +1,10 @@
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  ArrayUnique,
+  IsArray,
   IsBoolean,
+  IsNotEmpty,
   IsNumber,
   IsObject,
   IsOptional,
@@ -7,6 +12,10 @@ import {
   Min,
   MinLength,
 } from 'class-validator';
+import {
+  MAX_ARTISAN_CATEGORIES,
+  MIN_ARTISAN_CATEGORIES,
+} from '../artisans.constants';
 
 // All fields are optional — PATCH only updates what you send.
 export class UpdateArtisanProfileDto {
@@ -19,6 +28,20 @@ export class UpdateArtisanProfileDto {
   @IsString()
   @MinLength(2)
   specialty?: string;
+
+  // Replace the artisan's offered service categories (1 to 3 services)
+  @IsOptional()
+  @IsArray()
+  @ArrayMinSize(MIN_ARTISAN_CATEGORIES, {
+    message: `An artisan must provide at least ${MIN_ARTISAN_CATEGORIES} service`,
+  })
+  @ArrayMaxSize(MAX_ARTISAN_CATEGORIES, {
+    message: `An artisan can provide at most ${MAX_ARTISAN_CATEGORIES} services`,
+  })
+  @ArrayUnique({ message: 'Duplicate service category IDs are not allowed' })
+  @IsString({ each: true })
+  @IsNotEmpty({ each: true })
+  categoryIds?: string[];
 
   @IsOptional()
   @IsNumber()
