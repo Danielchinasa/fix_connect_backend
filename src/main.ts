@@ -26,10 +26,11 @@ async function bootstrap() {
   );
 
   // Enable CORS: allow configured origins in production, or reflect origin in dev.
-  // Strip trailing slashes so pasted URLs like "https://admin.example.com/" still match browser Origin headers.
+  // Strip wrapping quotes and trailing slashes so Render env values always match browser Origin headers.
   const corsOrigins = (process.env.CORS_ORIGINS ?? '')
+    .replace(/^['"]|['"]$/g, '')
     .split(',')
-    .map((origin) => origin.trim().replace(/\/+$/, ''))
+    .map((origin) => origin.trim().replace(/^['"]|['"]$/g, '').replace(/\/+$/, ''))
     .filter(Boolean);
 
   app.enableCors({
@@ -41,7 +42,6 @@ async function bootstrap() {
           : true,
     credentials: true,
     methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
   });
 
   app.useGlobalPipes(
@@ -67,5 +67,8 @@ async function bootstrap() {
   const port = process.env.PORT ?? 3000;
   await app.listen(port);
   console.log(`FixConnect API running on http://localhost:${port}/api/v1`);
+  console.log(
+    `CORS origins: ${corsOrigins.length > 0 ? corsOrigins.join(', ') : process.env.NODE_ENV === 'production' ? '(none — set CORS_ORIGINS!)' : '(all dev origins)'}`,
+  );
 }
 bootstrap();
