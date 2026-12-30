@@ -11,6 +11,10 @@ services:
         value: production
       - key: NODE_VERSION
         value: 24
+      # Comma-separated allowed browser origins (e.g. http://localhost:5173,http://localhost:3001
+      # for local testing, plus your deployed production admin dashboard URL).
+      - key: CORS_ORIGINS
+        sync: false
       # Secrets: set these in the Render dashboard (values never go in git).
       - key: DATABASE_URL
         sync: false

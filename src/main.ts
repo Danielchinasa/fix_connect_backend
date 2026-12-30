@@ -26,9 +26,10 @@ async function bootstrap() {
   );
 
   // Enable CORS: allow configured origins in production, or reflect origin in dev.
+  // Strip trailing slashes so pasted URLs like "https://admin.example.com/" still match browser Origin headers.
   const corsOrigins = (process.env.CORS_ORIGINS ?? '')
     .split(',')
-    .map((origin) => origin.trim())
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 
   app.enableCors({
